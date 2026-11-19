@@ -1,87 +1,50 @@
-# ShilpoShikha
+# শিল্পশিখা
 
-A React and Tailwind workspace for craft learning, artisan and buyer accounts, wholesale orders, simulated advances, shipment tracking, and admin verification.
+A Bengali-first learning and assessment module for seven Bangladeshi craft traditions. The React app saves learner progress in browser storage and uses the Python API for persistent progress, quiz attempts, and project photos in MySQL.
 
-## Run locally
+## Run the app
 
-Use two terminals from the project root.
-
-Terminal 1, install the Python API dependencies and start FastAPI:
-
-```powershell
-python -m pip install -r requirements.txt
-python -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
-```
-
-Terminal 2, start the React app:
-
-```powershell
+```sh
 npm install
 npm run dev
 ```
 
-Open the Vite URL, normally `http://127.0.0.1:5173`. FastAPI's interactive API documentation is at `http://127.0.0.1:8000/docs`.
+Open the Vite URL printed in the terminal. To enable the Python API, install Python 3.10 or later and run this in another terminal:
 
-New databases start empty; no sample accounts or orders are created. Create the first administrator before starting the API:
-
-```powershell
-python -m backend.create_admin
+```sh
+python -m pip install -r requirements.txt
+python backend/server.py
 ```
 
-Registration and login issue 30-day bearer tokens. The `X-User-Id` shortcut is disabled by default and should only be enabled for isolated testing.
+The API listens on `http://127.0.0.1:8000`; Vite proxies `/api` requests to it. The ignored `.env` file is preconfigured for the local XAMPP defaults (`127.0.0.1:3306`, MySQL user `root`, blank password). If your MySQL root account has a password, set `SHILPO_DB_PASSWORD` in `.env`. On startup, the API creates the `shilposhikha` database, its tables, and the named learner and assessor records. Project photos are stored in the ignored `backend/uploads/` folder.
 
-## MySQL
+For integration with Member 3 authentication, set `SHILPO_AUTH_JWT_SECRET` to the same HS256 signing secret used by the account API. Optional issuer and audience checks use `SHILPO_AUTH_JWT_ISSUER` and `SHILPO_AUTH_JWT_AUDIENCE`. The browser reads the access token from `localStorage` key `shilposhikha.accessToken`. Keep the auth secret empty only for local development; see [docs/module-integration.md](docs/module-integration.md) for the shared claims and endpoints.
 
-Create an empty MySQL database, then configure the API before starting it:
+For Member 3's OpenAI-compatible provider, set `AI_API_URL` to its full chat-completions endpoint, `AI_API_KEY` to its secret key, and `AI_MODEL` to the required model. Keep the key only in the ignored `.env`; restart the Python API after changing it. The signed-in learner's name and progress are loaded from the session and MySQL summary; the standalone local account is only shown while shared authentication is not configured.
 
-```powershell
-$env:DATABASE_URL = "mysql+pymysql://USER:PASSWORD@127.0.0.1:3306/shilposhikha"
-$env:SHILPO_DEMO_MODE = "false"
-python -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
-```
+## Learning and assessment flow
 
-Tables are created at startup. On a new production database, create the first administrator from an interactive prompt before starting the API:
+- Select any of seven crafts and one of three levels.
+- Read three Bengali lessons; the next lesson unlocks after completion and a quiz score of at least 70%.
+- Submit a JPG, PNG, or WebP practical-project photo (up to 5 MB) with a short note.
+- Switch to `মূল্যায়ক` to approve the pending submission or request a revision. Approval unlocks the next learning step.
+- Progress remains available in local browser storage when the API is offline; the connection indicator reports API and database availability.
+- Learner and assessor records use the project identities `learner-rupa-akter` and `craft-assessor`.
 
-Do not copy the local development `shilposhikha.db` into production. Start with a fresh production database.
+## AI feedback handoff
 
-```powershell
-$env:DATABASE_URL = "mysql+pymysql://USER:PASSWORD@127.0.0.1:3306/shilposhikha"
-$env:SHILPO_DEMO_MODE = "false"
-python -m backend.create_admin
-```
+`POST /api/ai/feedback` returns a local practice tip until Member 3 provides an endpoint. Set `AI_FEEDBACK_URL` to that service URL; optionally set `AI_FEEDBACK_TOKEN` for a bearer token. The provider should accept the learner context JSON and return `{"feedback":"..."}`. Provider errors fall back to the local tip.
 
-The command asks for an admin name, email, and a password without echoing it to the terminal. Use a migration tool before evolving a deployed schema.
+Inside each lesson, the learner can ask the contextual tutor a question. `POST /api/ai/tutor` uses `AI_API_URL`, `AI_API_KEY`, and `AI_MODEL` to send lesson context to the chat-completions provider. Set `AI_TUTOR_URL` and `AI_TUTOR_TOKEN` only if Member 3 supplies a dedicated tutor endpoint; it takes precedence over the shared chat-completions settings. Until either is configured, the API returns clearly labeled lesson-context guidance rather than generated AI.
 
-## AI provider
+## Database
 
-- The AI teacher and project feedback use an OpenAI-compatible chat-completions endpoint. Configure these variables in the API process to enable them:
-
-```powershell
-$env:AI_API_URL = "https://your-provider.example/v1/chat/completions"
-$env:AI_API_KEY = "YOUR_PROVIDER_KEY"
-$env:AI_MODEL = "YOUR_MODEL"
-```
-
-- Without all three values, AI routes return `503` and the UI disables AI actions; no canned answer or score is generated.
-
-## Member integration
-
-- Authentication is shared through `Authorization: Bearer <token>`. Member 1 and Member 2 should use the registered user ID from the token response, not accept a client-supplied owner ID.
-- Member 1's course, lesson, quiz, progress, and project-submission APIs are not present in this repository. The project feedback endpoint currently accepts a description; it needs a project/submission ID and assessment status integration once Member 1's schema/API is available. Photo upload and lesson unlock after approval remain with Member 1.
-- Member 2's artisan activation, product catalogue, product images, and pricing APIs are not present here. The order API now enforces the 20-piece minimum and validates artisan roles, but it still accepts product text and price from the buyer. Before joining the marketplace, replace those fields with a product ID and derive artisan and price from Member 2's approved catalogue.
-- This repository contains a React/Vite frontend and FastAPI backend, not Android or PHP modules. Android/PHP/MySQL integration requires the other member repositories and a shared API/database deployment plan.
-
-## Simulated workflows
-
-- Payment confirmation is simulated and never moves money.
-- Verification stores a document name only; no document upload, NID check, or identity provider is configured.
-- Delivery status is manually simulated; no courier API is connected.
-- Before public deployment, configure HTTPS, secrets, database migrations, rate limiting, account recovery, and real payment, identity, and courier providers as appropriate.
+The API initializes MySQL automatically. To initialize it manually in phpMyAdmin instead, import `database/mysql_schema.sql`; the server will then use the same schema and named account records.
 
 ## Checks
 
-```powershell
-npm run lint
+```sh
 npm run build
-python -m unittest backend.test_main
 ```
+
+The Python API dependencies are listed in `requirements.txt`.
