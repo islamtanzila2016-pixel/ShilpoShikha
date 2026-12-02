@@ -8,7 +8,7 @@ from getpass import getpass
 
 from sqlalchemy import func
 
-from backend.main import SessionLocal, User, hash_password
+from backend.main import SessionLocal, User, hash_password, init_db
 
 
 def main() -> None:
@@ -24,6 +24,7 @@ def main() -> None:
     if password != confirmation:
         raise SystemExit("The passwords do not match.")
 
+    init_db()
     with SessionLocal() as db:
         exists = db.query(User).filter(func.lower(User.email) == email).first()
         if exists:
