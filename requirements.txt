@@ -1,4 +1,10 @@
+<<<<<<< HEAD
 fastapi>=0.115
 uvicorn[standard]>=0.30
 sqlalchemy>=2.0
+=======
+fastapi>=0.115
+uvicorn[standard]>=0.30
+sqlalchemy>=2.0
+>>>>>>> fce67ad49d5564da64354dc3eef1fd0117ea73b8
 pymysql>=1.1
