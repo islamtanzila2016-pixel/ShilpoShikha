@@ -1,12 +1,5 @@
 import { useEffect, useState } from 'react'
-import {
-  ArrowRight, ArrowUpRight, BadgeCheck, Bell, BookOpenText, Check,
-  CheckCircle2, ChevronDown, CircleDollarSign, Clock3, FileCheck2, FileText,
-  Flower2, HandCoins, Image, LayoutDashboard, LoaderCircle, LogIn, LogOut, Menu,
-  PackageCheck, Plus, ReceiptText, Search, Send, ShieldCheck, Sparkles,
-  Truck, UserPlus, UsersRound, WandSparkles, X,
-} from 'lucide-react'
- 
+
 const navItems = [
   { label: 'Overview', icon: LayoutDashboard },
   { label: 'Orders', icon: PackageCheck },
