@@ -24,6 +24,7 @@ from backend.main import (
     AI_API_URL,
     AI_MODEL,
     ai_chat,
+    accept_order,
     calculate_order,
     create_order,
     decide_verification,
@@ -161,6 +162,26 @@ class OrderAuthorizationTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as error:
             update_shipment(self.other_order.id, ShipmentUpdate(status="Processing"), self.db, self.artisan)
         self.assertEqual(error.exception.status_code, 403)
+
+    def test_delivered_order_cannot_be_accepted_again(self):
+        self.own_order.status = "Delivered"
+        self.db.commit()
+        with self.assertRaises(HTTPException) as error:
+            accept_order(self.own_order.id, self.db, self.artisan)
+        self.assertEqual(error.exception.status_code, 409)
+
+    def test_shipment_must_follow_accepted_paid_sequential_workflow(self):
+        with self.assertRaises(HTTPException) as error:
+            update_shipment(self.own_order.id, ShipmentUpdate(status="Processing"), self.db, self.artisan)
+        self.assertEqual(error.exception.status_code, 409)
+
+        accept_order(self.own_order.id, self.db, self.artisan)
+        simulate_payment(self.own_order.id, self.db, self.buyer)
+        update_shipment(self.own_order.id, ShipmentUpdate(status="Processing"), self.db, self.artisan)
+
+        with self.assertRaises(HTTPException) as error:
+            update_shipment(self.own_order.id, ShipmentUpdate(status="Processing"), self.db, self.artisan)
+        self.assertEqual(error.exception.status_code, 409)
 
     def test_buyer_can_confirm_only_their_own_advance_once(self):
         with self.assertRaises(HTTPException) as error:

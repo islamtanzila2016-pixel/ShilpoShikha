@@ -69,16 +69,12 @@ const banglaText = (value = '') => {
     'Approved or returned': 'অনুমোদিত বা ফেরত',
     'Demo document review': 'নমুনা নথি পর্যালোচনা',
     'Available · local demo': 'উপলভ্য · স্থানীয় ডেমো',
-    'In production': 'উৎপাদন চলছে',
-    'In transit': 'পথে আছে',
     'বাংলা কারুশিল্পের শিক্ষক': 'বাংলা কারুশিল্পের শিক্ষক',
     'শিখুন, তৈরি করুন, এগিয়ে যান': 'শিখুন, তৈরি করুন, এগিয়ে যান',
     'Connecting…': 'সংযোগ করা হচ্ছে…', 'Retry connection': 'সংযোগ আবার চেষ্টা করুন',
-    'অ্যাকাউন্ট তৈরি করুন': 'অ্যাকাউন্ট তৈরি করুন', 'সাইন ইন করুন': 'সাইন ইন করুন', 'Your password': 'আপনার পাসওয়ার্ড',
-    'At least 8 characters': 'কমপক্ষে ৮টি অক্ষর', 'অর্ডার নিশ্চিত করুন': 'অর্ডার নিশ্চিত করুন',
-    'অগ্রিম নিশ্চিত করুন': 'অগ্রিম নিশ্চিত করুন', 'রসিদ প্রিন্ট করুন': 'রসিদ প্রিন্ট করুন',
-    'কাজের পর্যালোচনা': 'কাজের পর্যালোচনা', 'শুধুমাত্র ডেমো পেমেন্ট।': 'শুধুমাত্র ডেমো পেমেন্ট।',
-    'ডেমো অ্যাকাউন্টের পাসওয়ার্ড': 'ডেমো অ্যাকাউন্টের পাসওয়ার্ড', 'ইস্যুর তারিখ': 'ইস্যুর তারিখ',
+    'অ্যাকাউন্ট তৈরি করুন': 'অ্যাকাউন্ট তৈরি করুন', 'সাইন ইন করুন': 'সাইন ইন করুন',
+    'অর্ডার নিশ্চিত করুন': 'অর্ডার নিশ্চিত করুন',
+    'কাজের পর্যালোচনা': 'কাজের পর্যালোচনা', 'ইস্যুর তারিখ': 'ইস্যুর তারিখ',
     'বাস্তব ব্যবহারের আগে প্রকৃত পরিচয় যাচাই সেবা যুক্ত করুন।': 'বাস্তব ব্যবহারের আগে একটি প্রকৃত পরিচয় যাচাই সেবা যুক্ত করুন।',
     'Find orders or people': 'অর্ডার বা সদস্য খুঁজুন', 'New wholesale order': 'নতুন পাইকারি অর্ডার',
     'Meet your AI tutor': 'এআই শিক্ষকের সঙ্গে পরিচিত হোন', 'View all': 'সব দেখুন', 'Review': 'পর্যালোচনা',
@@ -89,21 +85,20 @@ const banglaText = (value = '') => {
     'নতুন অ্যাকাউন্ট শিক্ষার্থী, কারিগর বা ক্রেতা হিসেবে খোলা যায়। প্রশাসকের অনুমতি আলাদাভাবে দেওয়া হয়।': 'নতুন অ্যাকাউন্ট শিক্ষার্থী, কারিগর বা ক্রেতা হিসেবে খোলা যায়। প্রশাসকের অনুমতি আলাদাভাবে দেওয়া হয়।',
     'শুধু ডেমো যাচাই। এই পর্দায় এনআইডি নথি বা আইনগত পরিচয় যাচাই করা হয় না।': 'শুধু ডেমো যাচাই। এই পর্দায় এনআইডি নথি বা আইনগত পরিচয় যাচাই করা হয় না।',
     'শুধুমাত্র ডেমো পেমেন্ট।': 'শুধুমাত্র ডেমো পেমেন্ট।',
-    'রসিদ প্রিন্ট করুন': 'রসিদ প্রিন্ট করুন', 'ডিজিটাল রসিদ দেখুন': 'ডিজিটাল রসিদ দেখুন',
-    'অগ্রিম নিশ্চিত করুন': 'অগ্রিম নিশ্চিত করুন', 'Confirm simulated advance': 'নমুনা অগ্রিম নিশ্চিত করুন',
-    'অ্যাকাউন্ট তৈরি করুন': 'অ্যাকাউন্ট তৈরি করুন', 'অ্যাকাউন্ট খুলুন': 'অ্যাকাউন্ট খুলুন',
-    'Your password': 'আপনার পাসওয়ার্ড', 'At least 8 characters': 'কমপক্ষে ৮টি অক্ষর',
+    'ডিজিটাল রসিদ দেখুন': 'ডিজিটাল রসিদ দেখুন',
+    'Confirm simulated advance': 'নমুনা অগ্রিম নিশ্চিত করুন',
+    'অ্যাকাউন্ট খুলুন': 'অ্যাকাউন্ট খুলুন',
     'Full name': 'পুরো নাম', 'Email address': 'ইমেইল ঠিকানা', Password: 'পাসওয়ার্ড',
     'I am joining as': 'আমি যোগ দিচ্ছি', Location: 'ঠিকানা', Product: 'পণ্য',
     'Quantity (pieces)': 'পরিমাণ (টি)', 'Unit price (৳)': 'একক মূল্য (৳)', 'Delivery zone': 'ডেলিভারির এলাকা',
     'WHOLESALE WORKFLOW': 'পাইকারি অর্ডারের কার্যপ্রবাহ', 'Orders & delivery': 'অর্ডার ও ডেলিভারি',
     'COMMUNITY DIRECTORY': 'কমিউনিটির সদস্য তালিকা', 'People & identity': 'সদস্য ও পরিচয়',
-    'LEARN BY MAKING': 'কাজের মাধ্যমে শিখুন', 'AI classroom': 'এআই পাঠশালা',
+    'LEARN BY MAKING': 'কাজের মাধ্যমে শিখুন',
     'ADMIN DESK': 'প্রশাসনিক ডেস্ক', 'Review & approvals': 'পর্যালোচনা ও অনুমোদন',
     'Connecting to your workspace': 'আপনার কর্মক্ষেত্রের সঙ্গে সংযোগ করা হচ্ছে',
     'Workspace is offline': 'কর্মক্ষেত্র সংযোগ বিচ্ছিন্ন',
     'Join the craft community': 'কারুশিল্প কমিউনিটিতে যোগ দিন',
-    'Welcome back': 'আবার স্বাগতম', 'Checking the API and database connection.': 'এপিআই ও ডেটাবেসের সংযোগ পরীক্ষা করা হচ্ছে।',
+    'Checking the API and database connection.': 'এপিআই ও ডেটাবেসের সংযোগ পরীক্ষা করা হচ্ছে।',
     'Start XAMPP MySQL and the FastAPI server, then try again.': 'XAMPP MySQL ও FastAPI সার্ভার চালু করে আবার চেষ্টা করুন।',
     'সাইন ইন করুন or create a learner, artisan, or buyer account.': 'সাইন ইন করুন অথবা শিক্ষার্থী, কারিগর বা ক্রেতা হিসেবে অ্যাকাউন্ট খুলুন।',
     'Orders in motion': 'চলমান অর্ডার', 'Order accepted and assigned to the artisan.': 'অর্ডারটি গ্রহণ করে কারিগরের কাছে বরাদ্দ করা হয়েছে।',
@@ -113,9 +108,7 @@ const banglaText = (value = '') => {
     'Wholesale order placed. The artisan can now review it.': 'পাইকারি অর্ডার দেওয়া হয়েছে। এখন কারিগর এটি পর্যালোচনা করতে পারবেন।',
     'Digital order receipt': 'ডিজিটাল অর্ডার রসিদ', 'Create your account': 'আপনার অ্যাকাউন্ট তৈরি করুন',
     'ইতোমধ্যে কমিউনিটির সদস্য?': 'ইতোমধ্যে কমিউনিটির সদস্য?', 'ShilpoShikha-তে নতুন?': 'ShilpoShikha-তে নতুন?',
-    'অ্যাকাউন্ট খুলুন': 'অ্যাকাউন্ট খুলুন', 'ডেমো অ্যাকাউন্টের পাসওয়ার্ড': 'ডেমো অ্যাকাউন্টের পাসওয়ার্ড',
-    'Welcome back': 'আবার স্বাগতম', 'Jamdani sample order': 'জামদানি নমুনার অর্ডার',
-    'Handwoven jamdani table runner': 'হাতে বোনা জামদানি টেবিল রানার',
+    'Welcome back': 'আবার স্বাগতম',
     'Sonargaon': 'সোনারগাঁও', 'Rajshahi': 'রাজশাহী',
     'Artisan': 'কারিগর', 'Buyer': 'ক্রেতা', 'Learner': 'শিক্ষার্থী',
     '6 short lessons': '৬টি সংক্ষিপ্ত পাঠ', '4 short lessons': '৪টি সংক্ষিপ্ত পাঠ', '3 short lessons': '৩টি সংক্ষিপ্ত পাঠ',
@@ -276,11 +269,9 @@ function App() {
   async function switchUser(event) {
     const next = users.find((user) => String(user.id) === event.target.value)
     if (!next) return
-    try {
-      const result = await request('/api/auth/login', { method: 'POST', body: { email: next.email, password: 'demo-pass' } })
-      window.localStorage.setItem('shilposhikha-session', result.access_token)
-      setActiveUser(result.user)
-    } catch (error) { showNotice(error.message, 'error') }
+    window.localStorage.removeItem('shilposhikha-session')
+    window.localStorage.removeItem('shilposhikha-demo-token')
+    setActiveUser(next)
   }
  
   async function submitOrder(values) {
@@ -483,7 +474,8 @@ function KpiCard({ label, value, note, icon: Icon, trend, accent = false }) {
  
 function Overview({ stats, orders, verifications, loading, onNavigate, onNewOrder, currentUser }) {
   const pending = verifications.filter((item) => item.status === 'Pending')
-  return <div className="rise-in"><SectionHeading eyebrow={new Date().toLocaleDateString('bn-BD', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })} title={`শুভ সকাল, ${currentUser.name.split(' ')[0]}`} description="আপনার কারুশিল্প কমিউনিটিতে আজকের কার্যক্রমের সারসংক্ষেপ।" action={onNewOrder && <Button onClick={onNewOrder}><Plus size={16} />নতুন পাইকারি অর্ডার</Button>} />
+  const [today] = useState(() => new Date().toLocaleDateString('bn-BD', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }))
+  return <div className="rise-in"><SectionHeading eyebrow={today} title={`শুভ সকাল, ${currentUser.name.split(' ')[0]}`} description="আপনার কারুশিল্প কমিউনিটিতে আজকের কার্যক্রমের সারসংক্ষেপ।" action={onNewOrder && <Button onClick={onNewOrder}><Plus size={16} />নতুন পাইকারি অর্ডার</Button>} />
     <div className="mb-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-4"><KpiCard label="Community members" value={loading ? '—' : new Intl.NumberFormat('bn-BD').format(stats.users)} note={`${stats.artisans} verified artisans`} icon={UsersRound} trend /><KpiCard label="Active wholesale" value={loading ? '—' : new Intl.NumberFormat('bn-BD', { minimumIntegerDigits: 2 }).format(stats.active_orders)} note="Orders moving through production" icon={PackageCheck} trend /><KpiCard label="Advance collected" value={loading ? '—' : money(stats.advance_collected)} note="Simulated payment records" icon={CircleDollarSign} accent /><KpiCard label="Needs your review" value={loading ? '—' : new Intl.NumberFormat('bn-BD', { minimumIntegerDigits: 2 }).format(stats.pending_verifications)} note="Identity checks awaiting approval" icon={FileCheck2} /></div>
     <div className="grid gap-5 xl:grid-cols-[minmax(0,1.55fr)_minmax(310px,0.85fr)]"><div className="space-y-5">
       <section className="overflow-hidden rounded-md border border-stone-200 bg-white"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-100 px-5 py-4"><div><h2 className="text-sm font-bold text-stone-900">চলমান অর্ডার</h2><p className="mt-1 text-xs text-stone-500">আপনার নেটওয়ার্কজুড়ে উৎপাদন ও ডেলিভারি</p></div><button onClick={() => onNavigate('Orders')} className="inline-flex items-center gap-1 text-xs font-bold text-amber-900 hover:text-amber-700">সব দেখুন <ArrowRight size={14} /></button></div><div className="grid grid-cols-12 gap-1 border-b border-stone-100 px-5 pb-3 pt-4 text-[10px] font-bold uppercase tracking-wide text-stone-400"><span className="col-span-6 sm:col-span-5">অর্ডার ও কারিগর</span><span className="col-span-3 hidden sm:block">অগ্রিম</span><span className="col-span-4 sm:col-span-3">অবস্থা</span><span className="col-span-2 text-right">পরবর্তী</span></div><div className="divide-y divide-stone-100">{orders.slice(0, 3).map((order) => <div key={order.id} className="grid grid-cols-12 items-center gap-1 px-5 py-3.5"><div className="col-span-6 flex min-w-0 items-center gap-3 sm:col-span-5"><div className="hidden size-9 shrink-0 items-center justify-center rounded bg-[#faf2df] text-amber-900 sm:flex"><Image size={16} /></div><div className="min-w-0"><p className="truncate text-xs font-bold text-stone-800">{banglaText(order.product)}</p><p className="mt-1 truncate text-[10px] text-stone-500">{order.artisan} · {new Intl.NumberFormat('bn-BD').format(order.quantity)} টি</p></div></div><span className="col-span-3 hidden text-xs font-semibold text-stone-700 sm:block">{money(order.advance_amount)}</span><div className="col-span-4 sm:col-span-3"><Status>{order.status}</Status></div><div className="col-span-2 flex justify-end"><button title="অর্ডার দেখুন" onClick={() => onNavigate('Orders')} className="rounded p-2 text-stone-400 hover:bg-stone-100 hover:text-stone-800"><ArrowRight size={15} /></button></div></div>)}{orders.length === 0 && <p className="px-5 py-8 text-center text-sm text-stone-500">এখনও কোনো অর্ডার নেই। শুরু করতে প্রথম পাইকারি অর্ডারটি দিন।</p>}</div></section>
@@ -501,7 +493,15 @@ function OrdersView({ orders, user, busy, onNewOrder, onAction }) {
   const canPay = ['buyer', 'admin'].includes(user.role)
   return <div className="rise-in"><SectionHeading eyebrow="WHOLESALE WORKFLOW" title="Orders & delivery" description="From a buyer’s first request through the final delivery scan." action={user.role === 'buyer' || user.role === 'admin' ? <Button onClick={onNewOrder}><Plus size={16} />অর্ডার দিন</Button> : null} />
     <div className="mb-5 grid gap-3 sm:grid-cols-3"><KpiCard label="Open orders" value={String(orders.filter((order) => order.status !== 'Delivered').length).padStart(2, '0')} note="Awaiting a next step" icon={PackageCheck} /><KpiCard label="Advance due" value={money(orders.filter((order) => order.payment_status !== 'Advance paid').reduce((sum, order) => sum + order.advance_amount, 0))} note="50% of product subtotal" icon={HandCoins} /><KpiCard label="In transit" value={String(orders.filter((order) => order.delivery_status === 'In transit').length).padStart(2, '0')} note="Shipment tracking active" icon={Truck} /></div>
-    <div className="overflow-hidden rounded-md border border-stone-200 bg-white"><div className="overflow-x-auto"><table className="w-full min-w-210 border-collapse text-left"><thead><tr className="border-b border-stone-200 bg-stone-50/70 text-[10px] font-bold uppercase tracking-wide text-stone-500"><th className="px-4 py-3">অর্ডার</th><th className="px-4 py-3">ক্রেতা · কারিগর</th><th className="px-4 py-3">মোট</th><th className="px-4 py-3">অগ্রিম</th><th className="px-4 py-3">উৎপাদন</th><th className="px-4 py-3">ডেলিভারি</th><th className="px-4 py-3 text-right">কাজ</th></tr></thead><tbody className="divide-y divide-stone-100">{orders.map((order) => <tr key={order.id} className="align-middle hover:bg-[#fdfbf7]"><td className="px-4 py-4"><p className="max-w-55 truncate text-xs font-bold text-stone-800">{banglaText(order.product)}</p><p className="mt-1 text-[10px] text-stone-500">#{String(order.id).padStart(5, '0')} · {new Intl.NumberFormat('bn-BD').format(order.quantity)} টি</p></td><td className="px-4 py-4 text-xs text-stone-700">{order.buyer}<span className="mx-1.5 text-stone-300">/</span>{order.artisan}</td><td className="px-4 py-4 text-xs font-bold text-stone-800">{money(order.total_amount)}</td><td className="px-4 py-4"><div className="text-xs font-semibold text-stone-800">{money(order.advance_amount)}</div><div className="mt-1"><Status>{order.payment_status}</Status></div></td><td className="px-4 py-4"><Status>{order.status}</Status></td><td className="px-4 py-4"><button onClick={() => order.delivery_status === 'In transit' ? onAction(order, 'ship:Delivered') : onAction(order, 'ship:In transit')} disabled={!canAccept || busy} className="text-left disabled:cursor-default"><Status>{order.delivery_status}</Status><span className="mt-1 block text-[10px] text-stone-500">{banglaText(order.tracking_code || 'Update tracking')}</span></button></td><td className="px-4 py-4"><div className="flex justify-end gap-1.5">{canAccept && order.status === 'Awaiting artisan' && <button title="অর্ডার গ্রহণ করুন" onClick={() => onAction(order, 'accept')} className="rounded border border-stone-200 p-2 text-emerald-800 hover:bg-emerald-50"><Check size={14} /></button>}{canPay && order.payment_status !== 'Advance paid' && <button title="নমুনা অগ্রিম নিশ্চিত করুন" onClick={() => onAction(order, 'pay')} className="rounded border border-stone-200 p-2 text-amber-900 hover:bg-amber-50"><CircleDollarSign size={14} /></button>}<button title="ডিজিটাল রসিদ দেখুন" onClick={() => onAction(order, 'receipt')} className="rounded border border-stone-200 p-2 text-stone-600 hover:bg-stone-50"><ReceiptText size={14} /></button></div></td></tr>)}{orders.length === 0 && <tr><td colSpan="7" className="px-4 py-12 text-center text-sm text-stone-500">আপনার অর্ডার তালিকা খালি। নতুন পাইকারি অর্ডার এখানে দেখা যাবে।</td></tr>}</tbody></table></div></div>
+    <div className="overflow-hidden rounded-md border border-stone-200 bg-white"><div className="overflow-x-auto"><table className="w-full min-w-210 border-collapse text-left"><thead><tr className="border-b border-stone-200 bg-stone-50/70 text-[10px] font-bold uppercase tracking-wide text-stone-500"><th className="px-4 py-3">অর্ডার</th><th className="px-4 py-3">ক্রেতা · কারিগর</th><th className="px-4 py-3">মোট</th><th className="px-4 py-3">অগ্রিম</th><th className="px-4 py-3">উৎপাদন</th><th className="px-4 py-3">ডেলিভারি</th><th className="px-4 py-3 text-right">কাজ</th></tr></thead><tbody className="divide-y divide-stone-100">{orders.map((order) => <tr key={order.id} className="align-middle hover:bg-[#fdfbf7]"><td className="px-4 py-4"><p className="max-w-55 truncate text-xs font-bold text-stone-800">{banglaText(order.product)}</p><p className="mt-1 text-[10px] text-stone-500">#{String(order.id).padStart(5, '0')} · {new Intl.NumberFormat('bn-BD').format(order.quantity)} টি</p></td><td className="px-4 py-4 text-xs text-stone-700">{order.buyer}<span className="mx-1.5 text-stone-300">/</span>{order.artisan}</td><td className="px-4 py-4 text-xs font-bold text-stone-800">{money(order.total_amount)}</td><td className="px-4 py-4"><div className="text-xs font-semibold text-stone-800">{money(order.advance_amount)}</div><div className="mt-1"><Status>{order.payment_status}</Status></div></td><td className="px-4 py-4"><Status>{order.status}</Status></td>    <td className="px-4 py-4"><button onClick={() => {
+      const nextStatus = {
+        'Not dispatched': 'Processing',
+        Processing: 'Picked up',
+        'Picked up': 'In transit',
+        'In transit': 'Delivered',
+      }[order.delivery_status]
+      if (nextStatus) onAction(order, `ship:${nextStatus}`)
+    }} disabled={!canAccept || busy || order.delivery_status === 'Delivered'} className="text-left disabled:cursor-default"><Status>{order.delivery_status}</Status><span className="mt-1 block text-[10px] text-stone-500">{banglaText(order.tracking_code || 'Update tracking')}</span></button></td><td className="px-4 py-4"><div className="flex justify-end gap-1.5">{canAccept && order.status === 'Awaiting artisan' && <button title="অর্ডার গ্রহণ করুন" onClick={() => onAction(order, 'accept')} className="rounded border border-stone-200 p-2 text-emerald-800 hover:bg-emerald-50"><Check size={14} /></button>}{canPay && order.payment_status !== 'Advance paid' && <button title="নমুনা অগ্রিম নিশ্চিত করুন" onClick={() => onAction(order, 'pay')} className="rounded border border-stone-200 p-2 text-amber-900 hover:bg-amber-50"><CircleDollarSign size={14} /></button>}<button title="ডিজিটাল রসিদ দেখুন" onClick={() => onAction(order, 'receipt')} className="rounded border border-stone-200 p-2 text-stone-600 hover:bg-stone-50"><ReceiptText size={14} /></button></div></td></tr>)}{orders.length === 0 && <tr><td colSpan="7" className="px-4 py-12 text-center text-sm text-stone-500">আপনার অর্ডার তালিকা খালি। নতুন পাইকারি অর্ডার এখানে দেখা যাবে।</td></tr>}</tbody></table></div></div>
     <div className="mt-4 flex items-start gap-2 rounded border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs leading-5 text-amber-900"><CircleDollarSign size={15} className="mt-0.5 shrink-0" /><p><strong>শুধুমাত্র ডেমো পেমেন্ট।</strong> “অগ্রিম নিশ্চিত করুন” পরীক্ষার জন্য ৫০% নমুনা পেমেন্ট নথিভুক্ত করে। এটি বিকাশ, ব্যাংক বা পেমেন্ট সেবার সঙ্গে সংযুক্ত নয়।</p></div>
   </div>
 }

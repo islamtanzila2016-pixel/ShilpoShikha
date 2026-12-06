@@ -508,6 +508,10 @@ def accept_order(order_id: int, db: Session = Depends(get_db), actor: User = Dep
         raise HTTPException(status_code=404, detail="Order not found.")
     if actor.role not in ("artisan", "admin"):
         raise HTTPException(status_code=403, detail="An artisan must accept this order.")
+    if order.status in ("Accepted", "Delivered", "Cancelled"):
+        raise HTTPException(status_code=409, detail="This order can no longer be accepted.")
+    if order.status != "Awaiting artisan":
+        raise HTTPException(status_code=409, detail="This order is not awaiting an artisan.")
     if actor.role == "artisan" and order.artisan_id not in (None, actor.id):
         raise HTTPException(status_code=403, detail="This order is assigned to another artisan.")
     order.artisan_id = actor.id if actor.role == "artisan" else order.artisan_id
@@ -547,7 +551,21 @@ def update_shipment(order_id: int, payload: ShipmentUpdate, db: Session = Depend
         raise HTTPException(status_code=404, detail="Order not found.")
     if actor.role == "artisan" and order.artisan_id != actor.id:
         raise HTTPException(status_code=403, detail="This order is not assigned to you.")
+    if order.status in ("Cancelled", "Delivered"):
+        raise HTTPException(status_code=409, detail="This order's delivery status is final.")
+    if order.status != "Accepted":
+        raise HTTPException(status_code=409, detail="The order must be accepted before delivery can start.")
+    if order.payment_status != "Advance paid":
+        raise HTTPException(status_code=409, detail="The advance must be confirmed before delivery can start.")
+    shipment_sequence = ["Not dispatched", "Processing", "Picked up", "In transit", "Delivered"]
     shipment = db.query(Shipment).filter_by(order_id=order.id).first()
+    current_status = shipment.status if shipment else order.delivery_status
+    if current_status not in shipment_sequence:
+        raise HTTPException(status_code=409, detail="The current delivery status is invalid.")
+    current_index = shipment_sequence.index(current_status)
+    next_index = shipment_sequence.index(payload.status)
+    if next_index != current_index + 1:
+        raise HTTPException(status_code=409, detail="Delivery status must advance one step at a time.")
     if not shipment:
         shipment = Shipment(order_id=order.id, carrier=payload.carrier, tracking_code=f"SS-{secrets.token_hex(4).upper()}")
         db.add(shipment)
