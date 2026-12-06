@@ -8,6 +8,8 @@ from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from backend.test_support import column_names, fresh_engine
+
 from backend.main import (
     Base,
     ChatRequest,
@@ -23,10 +25,12 @@ from backend.main import (
     AI_API_KEY,
     AI_API_URL,
     AI_MODEL,
+    accept_order,
     ai_chat,
     accept_order,
     calculate_order,
     create_order,
+    dashboard,
     decide_verification,
     hash_password,
     issue_session,
@@ -107,7 +111,7 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(error.exception.status_code, 401)
 
     def test_bearer_token_resolves_its_user(self):
-        engine = create_engine("sqlite://")
+        engine = fresh_engine()
         Base.metadata.create_all(engine)
         test_session = sessionmaker(bind=engine)()
         try:
@@ -128,7 +132,7 @@ class AuthenticationTests(unittest.TestCase):
 
 class OrderAuthorizationTests(unittest.TestCase):
     def setUp(self):
-        self.engine = create_engine("sqlite://")
+        self.engine = fresh_engine()
         Base.metadata.create_all(self.engine)
         self.db = sessionmaker(bind=self.engine)()
         password_hash = hash_password("test-password")
@@ -213,13 +217,51 @@ class OrderAuthorizationTests(unittest.TestCase):
 
     def test_wholesale_order_requires_at_least_twenty_pieces(self):
         with self.assertRaises(ValidationError):
-            OrderRequest(product="Handwoven runner", quantity=19, unit_price=100, zone="Dhaka")
+            OrderRequest(product_id=1, quantity=19, zone="Dhaka")
 
-    def test_order_cannot_assign_a_non_artisan_as_maker(self):
-        payload = OrderRequest(product="Handwoven runner", quantity=20, unit_price=100, zone="Dhaka", artisan_id=self.other_buyer.id)
+    def test_order_requires_a_catalogue_product(self):
+        payload = OrderRequest(product_id=999, quantity=20, zone="Dhaka")
         with self.assertRaises(HTTPException) as error:
             create_order(payload, self.db, self.buyer)
         self.assertEqual(error.exception.status_code, 404)
+
+    def test_order_cannot_be_accepted_twice(self):
+        accept_order(self.own_order.id, self.db, self.artisan)
+        with self.assertRaises(HTTPException) as error:
+            accept_order(self.own_order.id, self.db, self.artisan)
+        self.assertEqual(error.exception.status_code, 409)
+
+    def test_shipment_requires_acceptance_and_advance(self):
+        with self.assertRaises(HTTPException) as error:
+            update_shipment(self.own_order.id, ShipmentUpdate(status="Processing"), self.db, self.artisan)
+        self.assertEqual(error.exception.status_code, 409)
+        accept_order(self.own_order.id, self.db, self.artisan)
+        with self.assertRaises(HTTPException) as error:
+            update_shipment(self.own_order.id, ShipmentUpdate(status="Processing"), self.db, self.artisan)
+        self.assertEqual(error.exception.status_code, 409)
+        simulate_payment(self.own_order.id, self.db, self.buyer)
+        result = update_shipment(self.own_order.id, ShipmentUpdate(status="In transit"), self.db, self.artisan)
+        self.assertEqual(result["delivery_status"], "In transit")
+        with self.assertRaises(HTTPException) as error:
+            update_shipment(self.own_order.id, ShipmentUpdate(status="Processing"), self.db, self.artisan)
+        self.assertEqual(error.exception.status_code, 409)
+
+    def test_dashboard_scopes_advance_totals_to_the_buyer(self):
+        simulate_payment(self.other_order.id, self.db, self.other_buyer)
+        self.assertEqual(dashboard(self.db, self.buyer)["advance_collected"], 0)
+        self.assertEqual(dashboard(self.db, self.admin)["advance_collected"], self.other_order.advance_amount)
+
+    def test_rejecting_a_second_verification_keeps_an_earlier_approval(self):
+        first = Verification(user_id=self.buyer.id, document_name="nid.pdf")
+        self.db.add(first)
+        self.db.commit()
+        decide_verification(first.id, VerificationDecision(status="Approved"), self.db, self.admin)
+        second = Verification(user_id=self.buyer.id, document_name="licence.pdf")
+        self.db.add(second)
+        self.db.commit()
+        decide_verification(second.id, VerificationDecision(status="Rejected"), self.db, self.admin)
+        self.db.refresh(self.buyer)
+        self.assertTrue(self.buyer.verified)
 
 
 if __name__ == "__main__":

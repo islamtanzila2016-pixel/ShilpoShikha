@@ -1,0 +1,6 @@
+{
+  "name": "ShilpoShikha - শিল্পশিখা",
+  "description": "Bangla-first handicraft learning and wholesale marketplace platform for rural women in Bangladesh with AI craft tutor, interactive lessons, fair-pricing calculator, and wholesale order management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

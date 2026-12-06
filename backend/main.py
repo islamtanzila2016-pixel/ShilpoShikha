@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import secrets
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from urllib.error import HTTPError, URLError
@@ -9,45 +10,37 @@ from urllib.request import Request, urlopen
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, and_, create_engine, func, or_, text
-from sqlalchemy.orm import DeclarativeBase, Session, mapped_column, sessionmaker
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, String, and_, func, inspect, or_, text
+from sqlalchemy.orm import Session, mapped_column
+
+from backend import marketplace
+# Shared auth/database pieces live in backend.core; they are imported here so existing
+# imports such as `from backend.main import SessionLocal` keep working.
+from backend.core import (  # noqa: F401
+    DATABASE_URL,
+    DEMO_MODE,
+    Base,
+    SessionLocal,
+    User,
+    UserSession,
+    admin_user,
+    current_user,
+    engine,
+    get_db,
+    hash_password,
+    issue_session,
+    resolve_user,
+    user_payload,
+    verify_password,
+)
 
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./shilposhikha.db")
-DEMO_MODE = os.getenv("SHILPO_DEMO_MODE", "false").lower() == "true"
 AI_API_URL = os.getenv("AI_API_URL", "").strip()
 AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
 AI_MODEL = os.getenv("AI_MODEL", "").strip()
-engine_options = {"connect_args": {"check_same_thread": False}} if DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(DATABASE_URL, pool_pre_ping=True, **engine_options)
-SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
-
-
-class Base(DeclarativeBase):
-    pass
-
-
-class User(Base):
-    __tablename__ = "users"
-
-    id = mapped_column(Integer, primary_key=True)
-    name = mapped_column(String(120), nullable=False)
-    email = mapped_column(String(190), unique=True, index=True, nullable=False)
-    password_hash = mapped_column(String(256), nullable=False)
-    role = mapped_column(String(24), nullable=False)
-    phone = mapped_column(String(40), default="")
-    location = mapped_column(String(120), default="")
-    verified = mapped_column(Boolean, default=False, nullable=False)
-
-
-class UserSession(Base):
-    __tablename__ = "user_sessions"
-
-    id = mapped_column(Integer, primary_key=True)
-    user_id = mapped_column(ForeignKey("users.id"), nullable=False)
-    token_hash = mapped_column(String(64), unique=True, index=True, nullable=False)
-    expires_at = mapped_column(DateTime, nullable=False)
+SHIPMENT_STEPS = ["Not dispatched", "Processing", "Picked up", "In transit", "Delivered"]
 
 
 class Verification(Base):
@@ -62,13 +55,21 @@ class Verification(Base):
 
 class Order(Base):
     __tablename__ = "orders"
+    __table_args__ = (
+        CheckConstraint(f"quantity >= {marketplace.WHOLESALE_MIN_QUANTITY}", name="ck_orders_moq"),
+        CheckConstraint("unit_price > 0", name="ck_orders_price"),
+    )
 
     id = mapped_column(Integer, primary_key=True)
     buyer_id = mapped_column(ForeignKey("users.id"), nullable=False)
     artisan_id = mapped_column(ForeignKey("users.id"), nullable=True)
-    product = mapped_column(String(180), nullable=False)
+    product_id = mapped_column(ForeignKey("products.id"), nullable=True)
+    product = mapped_column(String(180), nullable=False)  # product name at the time of ordering
+    delivery_address = mapped_column(String(300), default="", nullable=False)
+    buyer_phone = mapped_column(String(40), default="", nullable=False)
+    notes = mapped_column(String(1000), default="", nullable=False)
     quantity = mapped_column(Integer, nullable=False)
-    unit_price = mapped_column(Integer, nullable=False)
+    unit_price = mapped_column(Integer, nullable=False)  # catalogue price at the time of ordering
     subtotal = mapped_column(Integer, nullable=False)
     delivery_charge = mapped_column(Integer, nullable=False)
     advance_amount = mapped_column(Integer, nullable=False)
@@ -86,6 +87,7 @@ class Payment(Base):
     id = mapped_column(Integer, primary_key=True)
     order_id = mapped_column(ForeignKey("orders.id"), nullable=False)
     amount = mapped_column(Integer, nullable=False)
+    kind = mapped_column(String(16), default="advance", nullable=False)  # advance or balance
     method = mapped_column(String(40), nullable=False)
     status = mapped_column(String(24), nullable=False)
     reference = mapped_column(String(80), unique=True, nullable=False)
@@ -136,67 +138,32 @@ class FeedbackRequest(BaseModel):
 
 
 class OrderRequest(BaseModel):
-    product: str = Field(min_length=2, max_length=180)
-    quantity: int = Field(ge=20, le=100000)
-    unit_price: int = Field(gt=0, le=10000000)
+    product_id: int
+    quantity: int = Field(ge=marketplace.WHOLESALE_MIN_QUANTITY, le=100000)
     zone: Literal["Dhaka", "Chattogram", "Other district"] = "Dhaka"
-    artisan_id: int | None = None
+    delivery_address: str = Field(default="", max_length=300)
+    buyer_phone: str = Field(default="", max_length=40)
+    notes: str = Field(default="", max_length=1000)
+
+
+class PaymentRequest(BaseModel):
+    kind: Literal["advance", "balance"] = "advance"
+    method: Literal["bKash", "Nagad", "Rocket", "Bank"] = "bKash"
+
+
+class AccountUpdate(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    phone: str = Field(default="", max_length=40)
+    location: str = Field(default="", max_length=120)
+
+
+class DemoLoginRequest(BaseModel):
+    user_id: int
 
 
 class ShipmentUpdate(BaseModel):
     status: Literal["Processing", "Picked up", "In transit", "Delivered"]
-    carrier: str = "ShilpoShikha Logistics"
-
-
-def hash_password(password: str) -> str:
-    salt = secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 240000)
-    return f"{salt}${digest.hex()}"
-
-
-def verify_password(password: str, stored_hash: str) -> bool:
-    try:
-        salt, expected = stored_hash.split("$", 1)
-    except ValueError:
-        return False
-    actual = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 240000).hex()
-    return secrets.compare_digest(actual, expected)
-
-
-def issue_session(db: Session, user: User) -> str:
-    token = secrets.token_urlsafe(32)
-    token_hash = hashlib.sha256(token.encode()).hexdigest()
-    expires_at = datetime.now(timezone.utc) + timedelta(days=30)
-    db.add(UserSession(user_id=user.id, token_hash=token_hash, expires_at=expires_at))
-    db.commit()
-    return token
-
-
-def resolve_user(db: Session, authorization: str | None, x_user_id: int | None, demo_mode: bool = DEMO_MODE) -> User:
-    if authorization:
-        scheme, _, token = authorization.partition(" ")
-        if scheme.lower() != "bearer" or not token:
-            raise HTTPException(status_code=401, detail="A valid bearer token is required.")
-        token_hash = hashlib.sha256(token.encode()).hexdigest()
-        session = db.query(UserSession).filter_by(token_hash=token_hash).first()
-        if not session:
-            raise HTTPException(status_code=401, detail="Session is invalid or expired.")
-        expires_at = session.expires_at
-        if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
-        if expires_at <= datetime.now(timezone.utc):
-            db.delete(session)
-            db.commit()
-            raise HTTPException(status_code=401, detail="Session is invalid or expired.")
-        user = db.get(User, session.user_id)
-        if user:
-            return user
-        raise HTTPException(status_code=401, detail="Session user no longer exists.")
-    if demo_mode and x_user_id is not None:
-        user = db.get(User, x_user_id)
-        if user:
-            return user
-    raise HTTPException(status_code=401, detail="Sign in to continue.")
+    carrier: str = Field(default="ShilpoShikha Logistics", min_length=2, max_length=80)
 
 
 def calculate_order(quantity: int, unit_price: int, zone: str) -> dict[str, int]:
@@ -247,37 +214,35 @@ def ai_completion(messages: list[dict[str, str]], json_mode: bool = False) -> st
     return content.strip()
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-def user_payload(user: User) -> dict:
-    return {
-        "id": user.id,
-        "name": user.name,
-        "email": user.email,
-        "role": user.role,
-        "phone": user.phone,
-        "location": user.location,
-        "verified": user.verified,
-    }
-
-
 def order_payload(order: Order, db: Session) -> dict:
     buyer = db.get(User, order.buyer_id)
     artisan = db.get(User, order.artisan_id) if order.artisan_id else None
     shipment = db.query(Shipment).filter_by(order_id=order.id).first()
+    product = db.get(marketplace.Product, order.product_id) if order.product_id else None
+    image = None
+    if product:
+        image = db.query(marketplace.ProductImage).filter_by(product_id=product.id).order_by(marketplace.ProductImage.is_primary.desc(), marketplace.ProductImage.id).first()
+    created = order.created_at
+    estimated = (created + timedelta(days=product.production_days + 3)).date().isoformat() if product and created else None
+    payments = db.query(Payment).filter_by(order_id=order.id).order_by(Payment.id).all()
     return {
         "id": order.id,
         "buyer_id": order.buyer_id,
         "buyer": buyer.name if buyer else "Unknown buyer",
         "artisan_id": order.artisan_id,
         "artisan": artisan.name if artisan else "Unassigned",
+        "product_id": order.product_id,
         "product": order.product,
+        "product_image": marketplace.upload_url("products", image.file_name) if image else None,
+        "category_slug": (db.get(marketplace.ProductCategory, product.category_id).slug if product else None),
+        "buyer_phone": order.buyer_phone,
+        "delivery_address": order.delivery_address,
+        "notes": order.notes,
+        "estimated_delivery": estimated,
+        "payments": [
+            {"kind": payment.kind, "amount": payment.amount, "method": payment.method, "reference": payment.reference, "created_at": payment.created_at.isoformat() if payment.created_at else None}
+            for payment in payments
+        ],
         "quantity": order.quantity,
         "unit_price": order.unit_price,
         "subtotal": order.subtotal,
@@ -295,31 +260,88 @@ def order_payload(order: Order, db: Session) -> dict:
     }
 
 
-Base.metadata.create_all(bind=engine)
+UPGRADE_COLUMNS = {
+    "orders": [
+        ("product_id", "INTEGER NULL"),
+        ("delivery_address", "VARCHAR(300) NOT NULL DEFAULT ''"),
+        ("buyer_phone", "VARCHAR(40) NOT NULL DEFAULT ''"),
+        ("notes", "VARCHAR(1000) NOT NULL DEFAULT ''"),
+    ],
+    "payments": [("kind", "VARCHAR(16) NOT NULL DEFAULT 'advance'")],
+    "products": [
+        ("name_en", "VARCHAR(160) NOT NULL DEFAULT ''"),
+        ("dimensions", "VARCHAR(120) NOT NULL DEFAULT ''"),
+        ("production_days", "INTEGER NOT NULL DEFAULT 7"),
+    ],
+    "product_categories": [("slug", "VARCHAR(40) NULL")],
+    "artisan_profiles": [("capacity_note", "VARCHAR(120) NOT NULL DEFAULT ''")],
+    "product_pricing": [("labour_hours", "FLOAT NULL"), ("hourly_wage", "INTEGER NULL")],
+}
 
 
-app = FastAPI(title="ShilpoShikha API", version="0.1.0")
+def add_missing_columns(bind=engine) -> None:
+    """Additive upgrade for databases created by an earlier version (create_all never alters tables)."""
+    inspector = inspect(bind)
+    tables = set(inspector.get_table_names())
+    for table, columns in UPGRADE_COLUMNS.items():
+        if table not in tables:
+            continue
+        existing = {column["name"] for column in inspector.get_columns(table)}
+        for name, ddl in columns:
+            if name not in existing:
+                with bind.begin() as connection:
+                    connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+
+
+MYSQL_CHARSET = "utf8mb4"
+MYSQL_COLLATION = "utf8mb4_unicode_ci"
+
+
+def use_utf8mb4(bind=engine) -> None:
+    """MySQL/MariaDB: every table stores Bangla, so tables are created as utf8mb4 whatever the database
+    default is, and tables an earlier run created in another character set (e.g. latin1) are converted."""
+    for table in Base.metadata.tables.values():
+        table.dialect_options["mysql"]["charset"] = MYSQL_CHARSET
+        table.dialect_options["mysql"]["collate"] = MYSQL_COLLATION
+    if bind.dialect.name not in ("mysql", "mariadb"):
+        return
+    with bind.connect() as connection:
+        rows = connection.execute(
+            text("SELECT table_name, table_collation FROM information_schema.tables WHERE table_schema = DATABASE()")
+        ).all()
+    for table_name, collation in rows:
+        if table_name in Base.metadata.tables and not (collation or "").startswith(MYSQL_CHARSET):
+            with bind.begin() as connection:
+                connection.execute(text(f"ALTER TABLE `{table_name}` CONVERT TO CHARACTER SET {MYSQL_CHARSET} COLLATE {MYSQL_COLLATION}"))
+
+
+def init_db(bind=engine) -> None:
+    use_utf8mb4(bind)
+    Base.metadata.create_all(bind=bind)
+    use_utf8mb4(bind)  # converts tables that existed before this run
+    add_missing_columns(bind)
+    marketplace.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    with Session(bind=bind) as db:
+        marketplace.seed_categories(db)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(title="ShilpoShikha API", version="0.2.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+    allow_origins=["http://127.0.0.1:5173", "http://localhost:5173", "http://127.0.0.1:3000", "http://localhost:3000"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-def current_user(
-    authorization: str | None = Header(default=None),
-    x_user_id: int | None = Header(default=1 if DEMO_MODE else None, alias="X-User-Id"),
-    db: Session = Depends(get_db),
-) -> User:
-    return resolve_user(db, authorization, x_user_id)
-
-
-def admin_user(user: User = Depends(current_user)) -> User:
-    if user.role != "admin":
-        raise HTTPException(status_code=403, detail="Admin approval is required.")
-    return user
+app.include_router(marketplace.router)
+marketplace.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/api/uploads", StaticFiles(directory=marketplace.UPLOAD_DIR), name="uploads")
 
 
 @app.get("/api/health")
@@ -367,20 +389,83 @@ def logout(authorization: str | None = Header(default=None), db: Session = Depen
     return {"status": "ok"}
 
 
+@app.get("/api/auth/me")
+def me(user: User = Depends(current_user)):
+    return user_payload(user)
+
+
+@app.patch("/api/auth/me")
+def update_me(payload: AccountUpdate, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    user.name = payload.name.strip()
+    user.phone = payload.phone.strip()
+    user.location = payload.location.strip()
+    db.commit()
+    return user_payload(user)
+
+
+DEMO_EMAIL_DOMAIN = "@demo.shilposhikha.local"
+
+
+def demo_users(db: Session) -> list[User]:
+    return db.query(User).filter(User.email.like(f"%{DEMO_EMAIL_DOMAIN}")).order_by(User.id).all()
+
+
+@app.get("/api/auth/demo-personas")
+def demo_personas(db: Session = Depends(get_db)):
+    """Seeded demo accounts for one-click switching; empty unless SHILPO_DEMO_MODE=true."""
+    if not DEMO_MODE:
+        return {"enabled": False, "personas": []}
+    return {"enabled": True, "personas": [user_payload(user) for user in demo_users(db)]}
+
+
+@app.post("/api/auth/demo-login")
+def demo_login(payload: DemoLoginRequest, db: Session = Depends(get_db)):
+    if not DEMO_MODE:
+        raise HTTPException(status_code=403, detail="Demo personas are disabled.")
+    user = db.get(User, payload.user_id)
+    if not user or not user.email.endswith(DEMO_EMAIL_DOMAIN):
+        raise HTTPException(status_code=404, detail="Demo persona not found.")
+    token = issue_session(db, user)
+    return {"user": user_payload(user), "access_token": token, "token_type": "bearer", "demo": True}
+
+
 @app.get("/api/users")
 def list_users(db: Session = Depends(get_db), _admin: User = Depends(admin_user)):
     return [user_payload(user) for user in db.query(User).order_by(User.id).all()]
 
 
+def scoped_orders(db: Session, actor: User):
+    query = db.query(Order)
+    if actor.role == "buyer":
+        return query.filter(Order.buyer_id == actor.id)
+    if actor.role == "artisan":
+        return query.filter(or_(Order.artisan_id == actor.id, and_(Order.artisan_id.is_(None), Order.status == "Awaiting artisan")))
+    if actor.role == "admin":
+        return query
+    return None
+
+
 @app.get("/api/dashboard")
-def dashboard(db: Session = Depends(get_db), _user: User = Depends(current_user)):
-    payments_total = db.query(func.sum(Payment.amount)).filter(Payment.status == "Confirmed").scalar() or 0
+def dashboard(db: Session = Depends(get_db), actor: User = Depends(current_user)):
+    orders = scoped_orders(db, actor)
+    order_ids = [row.id for row in orders.with_entities(Order.id).all()] if orders is not None else []
+    payments = db.query(func.sum(Payment.amount)).filter(Payment.status == "Confirmed")
+    if actor.role != "admin":
+        payments = payments.filter(Payment.order_id.in_(order_ids or [-1]))
+    is_admin = actor.role == "admin"
+    pending_verifications = db.query(Verification).filter(Verification.status == "Pending").count() if is_admin else 0
+    pending_activations = db.query(marketplace.SellerActivationRequest).filter_by(status="Pending").count() if is_admin else 0
+    pending_products = db.query(marketplace.Product).filter_by(status=marketplace.PRODUCT_PENDING).count() if is_admin else 0
     return {
         "users": db.query(User).count(),
         "artisans": db.query(User).filter(User.role == "artisan").count(),
-        "active_orders": db.query(Order).filter(Order.status.notin_(["Delivered", "Cancelled"])).count(),
-        "pending_verifications": db.query(Verification).filter(Verification.status == "Pending").count(),
-        "advance_collected": int(payments_total),
+        "active_orders": orders.filter(Order.status.notin_(["Delivered", "Cancelled"])).count() if orders is not None else 0,
+        "pending_verifications": pending_verifications,
+        "pending_activations": pending_activations,
+        "pending_products": pending_products,
+        "pending_reviews": pending_verifications + pending_activations + pending_products,
+        "catalogue_products": marketplace.catalogue_query(db).count(),
+        "advance_collected": int(payments.scalar() or 0),
     }
 
 
@@ -390,6 +475,8 @@ def submit_verification(user_id: int, payload: VerificationRequest, db: Session 
         raise HTTPException(status_code=403, detail="You can only submit your own verification.")
     if not db.get(User, user_id):
         raise HTTPException(status_code=404, detail="User not found.")
+    if db.query(Verification).filter_by(user_id=user_id, status="Pending").first():
+        raise HTTPException(status_code=409, detail="A verification request is already awaiting review.")
     verification = Verification(user_id=user_id, document_name=payload.document_name)
     db.add(verification)
     db.commit()
@@ -400,17 +487,18 @@ def submit_verification(user_id: int, payload: VerificationRequest, db: Session 
 @app.get("/api/verifications")
 def list_verifications(db: Session = Depends(get_db), _admin: User = Depends(admin_user)):
     rows = db.query(Verification).order_by(Verification.submitted_at.desc()).all()
-    return [
-        {
+    result = []
+    for row in rows:
+        user = db.get(User, row.user_id)
+        result.append({
             "id": row.id,
             "user_id": row.user_id,
-            "name": db.get(User, row.user_id).name if db.get(User, row.user_id) else "Unknown",
+            "name": user.name if user else "Unknown",
             "document_name": row.document_name,
             "status": row.status,
             "submitted_at": row.submitted_at.isoformat() if row.submitted_at else None,
-        }
-        for row in rows
-    ]
+        })
+    return result
 
 
 @app.patch("/api/verifications/{verification_id}")
@@ -418,10 +506,13 @@ def decide_verification(verification_id: int, payload: VerificationDecision, db:
     row = db.get(Verification, verification_id)
     if not row:
         raise HTTPException(status_code=404, detail="Verification not found.")
+    if row.status != "Pending":
+        raise HTTPException(status_code=409, detail="This verification has already been reviewed.")
     row.status = payload.status
     user = db.get(User, row.user_id)
     if user:
-        user.verified = payload.status == "Approved"
+        approved_elsewhere = db.query(Verification).filter(Verification.user_id == user.id, Verification.id != row.id, Verification.status == "Approved").first()
+        user.verified = payload.status == "Approved" or approved_elsewhere is not None
     db.commit()
     return {"id": row.id, "status": row.status}
 
@@ -462,17 +553,8 @@ def project_feedback(payload: FeedbackRequest, _user: User = Depends(current_use
 
 @app.get("/api/orders")
 def list_orders(db: Session = Depends(get_db), actor: User = Depends(current_user)):
-    query = db.query(Order)
-    if actor.role == "buyer":
-        query = query.filter(Order.buyer_id == actor.id)
-    elif actor.role == "artisan":
-        query = query.filter(
-            or_(
-                Order.artisan_id == actor.id,
-                and_(Order.artisan_id.is_(None), Order.status == "Awaiting artisan"),
-            )
-        )
-    elif actor.role != "admin":
+    query = scoped_orders(db, actor)
+    if query is None:
         return []
     return [order_payload(order, db) for order in query.order_by(Order.created_at.desc()).all()]
 
@@ -481,20 +563,29 @@ def list_orders(db: Session = Depends(get_db), actor: User = Depends(current_use
 def create_order(payload: OrderRequest, db: Session = Depends(get_db), actor: User = Depends(current_user)):
     if actor.role not in ("buyer", "admin"):
         raise HTTPException(status_code=403, detail="Only buyers can place orders.")
-    if payload.artisan_id:
-        artisan = db.get(User, payload.artisan_id)
-        if not artisan or artisan.role != "artisan":
-            raise HTTPException(status_code=404, detail="Artisan not found.")
-    amounts = calculate_order(payload.quantity, payload.unit_price, payload.zone)
+    product = marketplace.catalogue_query(db).filter(marketplace.Product.id == payload.product_id).first()
+    if not product:
+        raise HTTPException(status_code=404, detail="This product is not available in the wholesale catalogue.")
+    try:
+        marketplace.validate_wholesale_quantity(payload.quantity, product.min_order_quantity, product.available_stock, product.production_capacity)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    amounts = calculate_order(payload.quantity, product.unit_price, payload.zone)
     order = Order(
+        delivery_address=payload.delivery_address.strip(),
+        buyer_phone=payload.buyer_phone.strip() or actor.phone or "",
+        notes=payload.notes.strip(),
         buyer_id=actor.id,
-        artisan_id=payload.artisan_id,
-        product=payload.product,
+        artisan_id=product.artisan_id,
+        product_id=product.id,
+        product=product.name[:180],
         quantity=payload.quantity,
-        unit_price=payload.unit_price,
+        unit_price=product.unit_price,
         zone=payload.zone,
         **{key: amounts[key] for key in ("subtotal", "delivery_charge", "advance_amount", "balance_amount")},
     )
+    # Ready stock is reserved first; the rest is made to order within production capacity.
+    product.available_stock -= min(product.available_stock, payload.quantity)
     db.add(order)
     db.commit()
     db.refresh(order)
@@ -508,12 +599,10 @@ def accept_order(order_id: int, db: Session = Depends(get_db), actor: User = Dep
         raise HTTPException(status_code=404, detail="Order not found.")
     if actor.role not in ("artisan", "admin"):
         raise HTTPException(status_code=403, detail="An artisan must accept this order.")
-    if order.status in ("Accepted", "Delivered", "Cancelled"):
-        raise HTTPException(status_code=409, detail="This order can no longer be accepted.")
-    if order.status != "Awaiting artisan":
-        raise HTTPException(status_code=409, detail="This order is not awaiting an artisan.")
     if actor.role == "artisan" and order.artisan_id not in (None, actor.id):
         raise HTTPException(status_code=403, detail="This order is assigned to another artisan.")
+    if order.status != "Awaiting artisan":
+        raise HTTPException(status_code=409, detail="This order has already been accepted.")
     order.artisan_id = actor.id if actor.role == "artisan" else order.artisan_id
     order.status = "Accepted"
     db.commit()
@@ -521,25 +610,38 @@ def accept_order(order_id: int, db: Session = Depends(get_db), actor: User = Dep
 
 
 @app.post("/api/orders/{order_id}/payments")
-def simulate_payment(order_id: int, db: Session = Depends(get_db), actor: User = Depends(current_user)):
+def simulate_payment(order_id: int, db: Session = Depends(get_db), actor: User = Depends(current_user), payload: PaymentRequest | None = None):
+    """Simulated payment: the 50% advance first, then the remaining balance after delivery. No money moves."""
+    payload = payload or PaymentRequest()
     order = db.get(Order, order_id)
     if not order:
         raise HTTPException(status_code=404, detail="Order not found.")
     if actor.role not in ("buyer", "admin") or (actor.role == "buyer" and order.buyer_id != actor.id):
         raise HTTPException(status_code=403, detail="Only the buyer can confirm this advance.")
-    if order.payment_status == "Advance paid":
-        raise HTTPException(status_code=409, detail="The advance is already confirmed.")
+    if payload.kind == "advance":
+        if order.payment_status in ("Advance paid", "Fully paid"):
+            raise HTTPException(status_code=409, detail="The advance is already confirmed.")
+        amount, next_status = order.advance_amount, "Advance paid"
+    else:
+        if order.payment_status == "Fully paid":
+            raise HTTPException(status_code=409, detail="This order is already fully paid.")
+        if order.payment_status != "Advance paid":
+            raise HTTPException(status_code=409, detail="Confirm the advance before paying the balance.")
+        if order.status != "Delivered":
+            raise HTTPException(status_code=409, detail="The balance is paid after delivery.")
+        amount, next_status = order.balance_amount, "Fully paid"
     payment = Payment(
         order_id=order.id,
-        amount=order.advance_amount,
-        method="Simulated bKash",
+        amount=amount,
+        kind=payload.kind,
+        method=f"Simulated {payload.method}",
         status="Confirmed",
         reference=f"SS-{secrets.token_hex(4).upper()}",
     )
-    order.payment_status = "Advance paid"
+    order.payment_status = next_status
     db.add(payment)
     db.commit()
-    return {"payment_id": payment.id, "amount": payment.amount, "status": payment.status, "reference": payment.reference, "simulated": True}
+    return {"payment_id": payment.id, "kind": payment.kind, "amount": payment.amount, "status": payment.status, "reference": payment.reference, "simulated": True}
 
 
 @app.patch("/api/orders/{order_id}/shipment")
@@ -551,21 +653,16 @@ def update_shipment(order_id: int, payload: ShipmentUpdate, db: Session = Depend
         raise HTTPException(status_code=404, detail="Order not found.")
     if actor.role == "artisan" and order.artisan_id != actor.id:
         raise HTTPException(status_code=403, detail="This order is not assigned to you.")
-    if order.status in ("Cancelled", "Delivered"):
-        raise HTTPException(status_code=409, detail="This order's delivery status is final.")
-    if order.status != "Accepted":
-        raise HTTPException(status_code=409, detail="The order must be accepted before delivery can start.")
-    if order.payment_status != "Advance paid":
-        raise HTTPException(status_code=409, detail="The advance must be confirmed before delivery can start.")
-    shipment_sequence = ["Not dispatched", "Processing", "Picked up", "In transit", "Delivered"]
+    if order.status == "Awaiting artisan":
+        raise HTTPException(status_code=409, detail="Accept the order before updating delivery.")
+    if order.payment_status not in ("Advance paid", "Fully paid"):
+        raise HTTPException(status_code=409, detail="The advance must be confirmed before dispatch.")
     shipment = db.query(Shipment).filter_by(order_id=order.id).first()
-    current_status = shipment.status if shipment else order.delivery_status
-    if current_status not in shipment_sequence:
-        raise HTTPException(status_code=409, detail="The current delivery status is invalid.")
-    current_index = shipment_sequence.index(current_status)
-    next_index = shipment_sequence.index(payload.status)
-    if next_index != current_index + 1:
-        raise HTTPException(status_code=409, detail="Delivery status must advance one step at a time.")
+    current = shipment.status if shipment else order.delivery_status
+    if current == "Delivered":
+        raise HTTPException(status_code=409, detail="This order has already been delivered.")
+    if SHIPMENT_STEPS.index(payload.status) <= SHIPMENT_STEPS.index(current):
+        raise HTTPException(status_code=409, detail="Delivery status can only move forward.")
     if not shipment:
         shipment = Shipment(order_id=order.id, carrier=payload.carrier, tracking_code=f"SS-{secrets.token_hex(4).upper()}")
         db.add(shipment)
@@ -591,7 +688,7 @@ def order_receipt(order_id: int, db: Session = Depends(get_db), actor: User = De
     return {
         "order": order_payload(order, db),
         "payments": [
-            {"amount": payment.amount, "method": payment.method, "status": payment.status, "reference": payment.reference}
+            {"kind": payment.kind, "amount": payment.amount, "method": payment.method, "status": payment.status, "reference": payment.reference}
             for payment in db.query(Payment).filter_by(order_id=order.id).all()
         ],
         "issued_at": datetime.now(timezone.utc).isoformat(),
