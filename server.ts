@@ -58,6 +58,11 @@ if (apiKey) {
   });
 }
 
+// Diagnostic: shows whether this server can see the Gemini key (never the key itself).
+app.get('/api/ai/status', (_req, res) => {
+  res.json({ geminiKeyConfigured: Boolean(apiKey), runtime: process.env.VERCEL ? 'vercel' : 'node' });
+});
+
 // Craft assistant endpoint (Bangla-first)
 app.post('/api/ai/ask-craft', async (req, res) => {
   try {
