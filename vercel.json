@@ -8,7 +8,7 @@
   },
   "rewrites": [
     { "source": "/api/ai/:path*", "destination": "/api" },
-    { "source": "/api/:path*", "destination": "https://YOUR-BACKEND-URL/api/:path*" },
+    { "source": "/api/:path*", "destination": "https://backend-production-4db3fc4c.up.railway.app/api/:path*" },
     { "source": "/((?!api/).*)", "destination": "/index.html" }
   ]
 }
