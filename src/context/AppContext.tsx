@@ -435,7 +435,9 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children, isAndroidVie
     setSubmissions((prev) => [newSub, ...prev]);
     addNotification(
       'ব্যবহারিক প্রকল্প জমা হয়েছে 📤',
-      `"${sub.projectTitle}" প্রকল্প সফলভাবে জমা হয়েছে। এআই প্রাথমিক পর্যালোচনা চলছে।`,
+      sub.assessmentSource === 'gemini'
+        ? `"${sub.projectTitle}"-এর Gemini প্রাথমিক পর্যালোচনা সংরক্ষিত হয়েছে; প্রশিক্ষকের চূড়ান্ত মূল্যায়ন অপেক্ষমাণ।`
+        : `"${sub.projectTitle}" প্রশিক্ষকের পর্যালোচনার জন্য জমা হয়েছে। Gemini মূল্যায়ন চালানো হয়নি।`,
       'project'
     );
   };

@@ -1,18 +1,46 @@
 import express from 'express';
 import dotenv from 'dotenv';
+import { existsSync } from 'fs';
 import http from 'http';
 import https from 'https';
 import path from 'path';
+import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
-
-dotenv.config();
+import { createGeminiFetch, GeminiRetryError } from './geminiFetch';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+dotenv.config({
+  path: [path.join(__dirname, '.env.local'), path.join(__dirname, '.env')].filter((file) =>
+    existsSync(file),
+  ),
+});
+
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
+
+app.use((req, res, next) => {
+  const incomingId = req.header('x-request-id');
+  const requestId = incomingId && /^[a-zA-Z0-9-]{1,64}$/.test(incomingId)
+    ? incomingId
+    : randomUUID();
+  const startedAt = process.hrtime.bigint();
+  res.locals.requestId = requestId;
+  res.setHeader('X-Request-ID', requestId);
+  res.on('finish', () => {
+    console.info(JSON.stringify({
+      event: 'http.request.complete',
+      requestId,
+      method: req.method,
+      path: req.path,
+      status: res.statusCode,
+      durationMs: Number(process.hrtime.bigint() - startedAt) / 1_000_000,
+    }));
+  });
+  next();
+});
 
 // Everything under /api except /api/ai/* belongs to the FastAPI backend (accounts, artisan
 // marketplace, orders, uploads). It is streamed through untouched, so this must run before
@@ -45,100 +73,316 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: '10mb' }));
 
 // Initialize Google Gen AI with telemetry header
-const apiKey = process.env.GEMINI_API_KEY;
+const apiKey = process.env.GEMINI_API_KEY?.trim();
 let ai: GoogleGenAI | null = null;
 if (apiKey) {
   ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
+      apiVersion: 'v1beta',
+      timeout: 60_000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
+      retryOptions: { attempts: 1 },
+      fetch: createGeminiFetch(),
     },
+  });
+}
+
+const GEMINI_TEXT_MODEL = 'gemini-3.8-flash';
+const GEMINI_TRANSCRIPTION_MODEL = 'gemini-3.5-transcribe';
+const GEMINI_TTS_MODEL = 'gemini-3.8-flash-tts';
+
+function geminiErrorStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const status = 'status' in error ? error.status : undefined;
+  return typeof status === 'number' ? status : undefined;
+}
+
+function geminiFailureCategory(error: unknown): string {
+  const status = geminiErrorStatus(error);
+  if (status === 429) return 'rate_limited_or_quota';
+  if (status === 503) return 'provider_unavailable';
+  if (status === 404) return 'model_unavailable';
+  if (status === 400) return 'invalid_request';
+  if (status === 401 || status === 403) return 'authentication_or_access';
+  if (error instanceof Error && (error.name === 'AbortError' || /timeout|timed out/i.test(error.message))) {
+    return 'timeout';
+  }
+  return 'provider_or_network_error';
+}
+
+async function measuredGeminiRequest<T>(
+  requestId: string,
+  operation: string,
+  payloadBytes: number,
+  request: () => Promise<T>,
+): Promise<T> {
+  const startedAt = process.hrtime.bigint();
+  console.info(JSON.stringify({
+    event: 'gemini.request.start',
+    requestId,
+    operation,
+    model: operation === 'chat' || operation === 'project_review'
+      ? GEMINI_TEXT_MODEL
+      : operation === 'speech_generation'
+        ? GEMINI_TTS_MODEL
+        : GEMINI_TRANSCRIPTION_MODEL,
+    payloadBytes,
+  }));
+  try {
+    const result = await request();
+    console.info(JSON.stringify({
+      event: 'gemini.request.complete',
+      requestId,
+      operation,
+      outcome: 'success',
+      durationMs: Number(process.hrtime.bigint() - startedAt) / 1_000_000,
+    }));
+    return result;
+  } catch (error) {
+    console.warn(JSON.stringify({
+      event: 'gemini.request.complete',
+      requestId,
+      operation,
+      outcome: 'failure',
+      status: geminiErrorStatus(error) ?? null,
+      category: geminiFailureCategory(error),
+      durationMs: Number(process.hrtime.bigint() - startedAt) / 1_000_000,
+    }));
+    throw error;
+  }
+}
+
+function geminiErrorPayload(error: unknown): {
+  code?: string;
+  message?: string;
+  retryAfterMs?: number;
+  quotaExhausted?: boolean;
+} {
+  if (error instanceof GeminiRetryError) {
+    return {
+      code: error.providerCode,
+      message: error.providerMessage,
+      retryAfterMs: error.retryAfterMs,
+      quotaExhausted: error.quotaExhausted,
+    };
+  }
+  if (!(error instanceof Error)) return {};
+  try {
+    const payload: unknown = JSON.parse(error.message);
+    if (typeof payload !== 'object' || payload === null || !('error' in payload)) return {};
+    const details = payload.error;
+    if (typeof details !== 'object' || details === null) return {};
+    return {
+      code: 'status' in details && typeof details.status === 'string' ? details.status : undefined,
+      message: 'message' in details && typeof details.message === 'string' ? details.message : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function respondWithGeminiError(
+  res: express.Response,
+  operation: string,
+  error: unknown,
+) {
+  const upstreamStatus = geminiErrorStatus(error);
+  const providerError = geminiErrorPayload(error);
+  const timedOut =
+    error instanceof Error &&
+    (error.name === 'AbortError' || /timeout|timed out/i.test(`${error.name} ${error.message}`));
+  console.error(
+    `Gemini ${operation} failed${upstreamStatus ? ` (HTTP ${upstreamStatus})` : ''}${providerError.code ? ` (${providerError.code})` : ''}`,
+  );
+
+  if (timedOut) {
+    return res.status(504).json({
+      error: 'Gemini উত্তর দিতে বেশি সময় নিচ্ছে। আবার চেষ্টা করুন।',
+      source: 'unavailable',
+    });
+  }
+  if (upstreamStatus === 401 || upstreamStatus === 403) {
+    return res.status(502).json({
+      error: 'Gemini API key বা API access যাচাই করা যায়নি। সার্ভার কনফিগারেশন দেখুন।',
+      source: 'unavailable',
+    });
+  }
+  if (upstreamStatus === 429) {
+    const quotaExhausted =
+      providerError.quotaExhausted ||
+      /quota.{0,80}(?:exceeded|exhausted)|(?:exceeded|exhausted).{0,80}quota|per[_ ]day|billing.{0,40}(?:plan|limit)/i.test(
+        providerError.message || '',
+      );
+    if (!quotaExhausted && providerError.retryAfterMs !== undefined) {
+      const retryAfterSeconds = Math.ceil(providerError.retryAfterMs / 1_000);
+      res.set('Retry-After', String(retryAfterSeconds));
+      return res.status(503).json({
+        error: `Gemini-তে এখন অনেক অনুরোধ যাচ্ছে। ${retryAfterSeconds} সেকেন্ড পরে আবার চেষ্টা করুন।`,
+        retryAfterSeconds,
+        source: 'unavailable',
+      });
+    }
+    return res.status(503).json({
+      error: quotaExhausted
+        ? 'Gemini API-র কোটা শেষ হয়েছে। Google AI Studio-তে প্রকল্পের কোটা ও বিলিং পরীক্ষা করুন।'
+        : 'Gemini-তে এখন অনেক অনুরোধ যাচ্ছে। কিছুক্ষণ অপেক্ষা করে আবার চেষ্টা করুন।',
+      source: 'unavailable',
+    });
+  }
+  if (upstreamStatus === 503) {
+    if (providerError.retryAfterMs !== undefined) {
+      const retryAfterSeconds = Math.ceil(providerError.retryAfterMs / 1_000);
+      res.set('Retry-After', String(retryAfterSeconds));
+      return res.status(503).json({
+        error: `Gemini সেবা সাময়িকভাবে ব্যস্ত। ${retryAfterSeconds} সেকেন্ড পরে আবার চেষ্টা করুন।`,
+        retryAfterSeconds,
+        source: 'unavailable',
+      });
+    }
+    return res.status(503).json({
+      error: 'Gemini সেবা সাময়িকভাবে ব্যস্ত। কিছুক্ষণ অপেক্ষা করে আবার চেষ্টা করুন।',
+      source: 'unavailable',
+    });
+  }
+  if (upstreamStatus === 404) {
+    return res.status(502).json({
+      error: 'Gemini মডেলটি পাওয়া যায়নি। সার্ভারের মডেল কনফিগারেশন পরীক্ষা করুন।',
+      source: 'unavailable',
+    });
+  }
+  if (upstreamStatus === 400) {
+    return res.status(502).json({
+      error: 'Gemini অনুরোধটি গ্রহণ করেনি। অনুরোধের কনফিগারেশন পরীক্ষা করুন।',
+      source: 'unavailable',
+    });
+  }
+  return res.status(502).json({
+    error: 'Gemini সেবায় সমস্যা হয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।',
+    source: 'unavailable',
   });
 }
 
 // Craft assistant endpoint (Bangla-first)
 app.post('/api/ai/ask-craft', async (req, res) => {
   try {
-    const { prompt, craftCategory, lessonTitle, history } = req.body;
-    if (!prompt) {
+    const { prompt, craftCategory, lessonTitle, history } = req.body || {};
+    if (typeof prompt !== 'string' || !prompt.trim()) {
       return res.status(400).json({ error: 'Prompt is required' });
+    }
+    if (prompt.length > 2000) {
+      return res.status(413).json({ error: 'Prompt is too long.' });
     }
 
     if (!ai) {
-      // Fallback response if GEMINI_API_KEY is not set
-      return res.json({
-        reply: getFallbackCraftAdvice(prompt, craftCategory, lessonTitle),
-        source: 'local-knowledge-base',
+      return res.status(503).json({
+        error: 'Gemini is not configured. Set GEMINI_API_KEY in the project-root .env.local and restart the Node service.',
+        source: 'unavailable',
       });
     }
 
-    const systemInstruction = `You are "শিল্পশিখা এআই সহায়িকা" (ShilpoShikha AI Craft Tutor), a warm, encouraging, expert mentor for rural women artisans in Bangladesh.
+    const systemInstruction = `You are "শিল্পশিখা এআই সহায়িকা" (ShilpoShikha AI Craft Tutor), a warm, patient craft teacher for rural women and beginner artisans in Bangladesh.
 Craft categories covered: Hogla leaf (হোগলা পাতা), Jute (পাট), Water-hyacinth (কচুরিপানা), Bamboo (বাঁশ), Cane (বেত), Nakshi Kantha (নকশি কাঁথা), Shataranji (শতরঞ্জি).
 Context craft category: ${craftCategory || 'সাধারণ হস্তশিল্প'}
 Context lesson: ${lessonTitle || 'সাধারণ প্রশিক্ষণ'}
 
 Guidelines:
-1. Always respond in fluent, easy-to-understand, respectful Bangla (সহজ ও সাবলীল বাংলা, যেমন: আপনি/তোমরা স্নেহভাজন সম্বোধন).
-2. Give practical, step-by-step guidance tailored for rural artisans. Mention local Bengali tools (সুঁই, দা, ছেনি, তাঁত, বোবিন, ফ্রেম, কাঁচি), raw material preparation (শুকানো, আঁশ পরিষ্কার, রঙ করা), safety, and quality control.
-3. Be encouraging, patient, and empowering. Mention fair pricing and wholesale standards when relevant.
-4. Keep the answer structured with short paragraphs or bullet points so it is easy to read on mobile screens.`;
+1. Follow the learner's language: answer in natural Bangladeshi Bangla for Bangla questions, English for English questions, and comfortably code-switch when the learner mixes Bangla and English. Understand informal Bangla and Banglish. Do not translate unless asked.
+2. Use simple, respectful words and "আপনি". Explain one clear step at a time, with practical local craft examples; avoid unnecessary technical terms.
+3. Keep the current craft category and lesson in mind. Use the conversation history to understand follow-up questions; do not repeat the welcome or ask the learner to restate context.
+4. Be encouraging and patient. If a question is unclear, ask one short clarifying question instead of guessing.
+5. When helpful, name familiar tools and materials (সুঁই, কাঁচি, তাঁত, পাট, হোগলা পাতা), safe preparation, quality checks, and fair pricing. Keep answers concise and easy to follow aloud.`;
 
-    const contents = history && Array.isArray(history) && history.length > 0
-      ? history.map((msg: { sender: string; text: string }) => ({
-          role: msg.sender === 'user' ? 'user' : 'model',
-          parts: [{ text: msg.text }],
-        }))
-      : [];
+    const contents: { role: 'user' | 'model'; parts: { text: string }[] }[] = [];
+    if (Array.isArray(history)) {
+      for (const msg of history.slice(-12)) {
+        if (
+          !msg ||
+          (msg.sender !== 'user' && msg.sender !== 'ai') ||
+          typeof msg.text !== 'string' ||
+          !msg.text.trim()
+        ) {
+          continue;
+        }
+        const role = msg.sender === 'user' ? 'user' : 'model';
+        const previous = contents[contents.length - 1];
+        if (previous?.role === role) {
+          previous.parts[0].text += `\n${msg.text.slice(0, 4000)}`;
+        } else {
+          contents.push({ role, parts: [{ text: msg.text.slice(0, 4000) }] });
+        }
+      }
+    }
+    while (contents[0]?.role === 'model') contents.shift();
 
     contents.push({
       role: 'user',
-      parts: [{ text: prompt }],
+      parts: [{ text: prompt.trim() }],
     });
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
-      contents,
-      config: {
-        systemInstruction,
-      },
-    });
+    const response = await measuredGeminiRequest(
+      res.locals.requestId,
+      'chat',
+      Buffer.byteLength(JSON.stringify({ systemInstruction, contents }), 'utf8'),
+      () => ai!.models.generateContent({
+        model: GEMINI_TEXT_MODEL,
+        contents,
+        config: {
+          systemInstruction,
+        },
+      }),
+    );
 
+    const reply = response.text?.trim();
+    if (!reply) {
+      return res.status(502).json({
+        error: 'Gemini কোনো লেখা উত্তর দেয়নি। আবার চেষ্টা করুন।',
+        source: 'unavailable',
+      });
+    }
     return res.json({
-      reply: response.text || 'দুঃখিত, কোনো উত্তর পাওয়া যায়নি। আবার চেষ্টা করুন।',
-      source: 'gemini-3.8-flash',
+      reply,
+      source: 'gemini',
+      model: GEMINI_TEXT_MODEL,
     });
   } catch (error: any) {
-    console.error('Gemini API craft error:', error);
-    // Graceful fallback on API error or rate-limit
-    const fallback = getFallbackCraftAdvice(req.body.prompt, req.body.craftCategory, req.body.lessonTitle);
-    return res.json({
-      reply: fallback,
-      source: 'fallback-safety',
-      error: error.message,
-    });
+    return respondWithGeminiError(res, 'text request', error);
   }
 });
 
 // Project review endpoint (Bangla-first)
 app.post('/api/ai/review-project', async (req, res) => {
   try {
-    const { craftCategory, lessonTitle, projectDescription, imageBase64 } = req.body;
+    const { craftCategory, lessonTitle, projectDescription, imageBase64, assessmentCriteria } = req.body;
 
     if (!ai) {
-      return res.json(getFallbackProjectFeedback(craftCategory, lessonTitle, projectDescription));
+      return res.status(503).json({
+        error: 'Gemini is not configured. Set GEMINI_API_KEY in the project-root .env.local and restart the Node service.',
+        source: 'unavailable',
+      });
     }
 
     const systemInstruction = `You are the Master Craft Examiner for ShilpoShikha (শিল্পশিখা ব্যবহারিক পরীক্ষা মূল্যায়নকারী).
 Evaluate a rural artisan learner's practical project submission in Bangladesh.
 Craft: ${craftCategory}
-Lesson: ${lessonTitle}
+Lesson/project: ${lessonTitle}
+Assessment criteria:
+${Array.isArray(assessmentCriteria)
+  ? assessmentCriteria
+      .filter((item: unknown): item is string => typeof item === 'string')
+      .slice(0, 10)
+      .map((item: string) => item.slice(0, 200))
+      .join('\n')
+  : 'সেলাইয়ের সমতা, ফোঁড়ের দূরত্ব, সারিবদ্ধতা, নকশার সম্পূর্ণতা এবং কৌশলের যথার্থতা।'}
+
+Evaluate only what is visible in the submitted photo and stated in the description. Score the criteria consistently, explain uncertainty when image evidence is insufficient, and treat every score and pass recommendation as preliminary for a human trainer to review.
 
 Respond in strict JSON with:
 {
   "score": number (0-100),
-  "isApproved": boolean (score >= 70),
+  "isApproved": boolean (score >= 70; preliminary recommendation only, never final approval),
   "strengths": string[] (2-3 points in Bangla praising craftsmanship),
   "areasForImprovement": string[] (1-2 constructive points in Bangla for refinement),
   "overallFeedback": string (3-4 sentences in Bangla encouraging the artisan and giving actionable quality advice),
@@ -146,13 +390,24 @@ Respond in strict JSON with:
 }`;
 
     const parts: any[] = [];
-    if (imageBase64 && imageBase64.startsWith('data:image')) {
-      const mimeType = imageBase64.split(';')[0].replace('data:', '');
-      const base64Data = imageBase64.split(',')[1];
+    if (imageBase64 !== undefined) {
+      if (typeof imageBase64 !== 'string' || imageBase64.length > 7_000_000) {
+        return res.status(413).json({
+          error: 'প্রকল্পের ছবিটি ৫MB-এর বেশি। ছোট ছবি দিয়ে আবার চেষ্টা করুন।',
+          source: 'unavailable',
+        });
+      }
+      const imageMatch = imageBase64.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]+={0,2})$/i);
+      if (!imageMatch) {
+        return res.status(415).json({
+          error: 'প্রকল্পের ছবি PNG, JPG বা WebP হতে হবে।',
+          source: 'unavailable',
+        });
+      }
       parts.push({
         inlineData: {
-          mimeType,
-          data: base64Data,
+          mimeType: imageMatch[1].toLowerCase(),
+          data: imageMatch[2],
         },
       });
     }
@@ -161,27 +416,57 @@ Respond in strict JSON with:
       text: `প্রকল্পের বিবরণ: ${projectDescription || 'শিক্ষার্থী তার হস্তশিল্প কাজটি সম্পন্ন করে ছবি জমা দিয়েছে।'}. অনুগ্রহ করে বুনন, সমতা, ফিনিশিং ও রঙ সমন্বয় মূল্যায়ন করুন।`,
     });
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
-      contents: { parts },
-      config: {
-        systemInstruction,
-        responseMimeType: 'application/json',
-      },
-    });
+    const payloadBytes = Buffer.byteLength(JSON.stringify({ systemInstruction, parts }), 'utf8');
+    const response = await measuredGeminiRequest(
+      res.locals.requestId,
+      'project_review',
+      payloadBytes,
+      () => ai!.models.generateContent({
+        model: GEMINI_TEXT_MODEL,
+        contents: { parts },
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+        },
+      }),
+    );
 
-    const parsed = JSON.parse(response.text || '{}');
-    return res.json(parsed);
+    const parsed: unknown = JSON.parse(response.text || '{}');
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      !('score' in parsed) ||
+      typeof parsed.score !== 'number' ||
+      parsed.score < 0 ||
+      parsed.score > 100 ||
+      !('strengths' in parsed) ||
+      !Array.isArray(parsed.strengths) ||
+      !parsed.strengths.every((item) => typeof item === 'string') ||
+      !('areasForImprovement' in parsed) ||
+      !Array.isArray(parsed.areasForImprovement) ||
+      !parsed.areasForImprovement.every((item) => typeof item === 'string') ||
+      !('overallFeedback' in parsed) ||
+      typeof parsed.overallFeedback !== 'string' ||
+      !('badgeEarned' in parsed) ||
+      typeof parsed.badgeEarned !== 'string'
+    ) {
+      return res.status(502).json({
+        error: 'Gemini-এর প্রকল্প মূল্যায়নটি যাচাই করা যায়নি। আবার চেষ্টা করুন।',
+        source: 'unavailable',
+      });
+    }
+    return res.json({
+      ...parsed,
+      isApproved: parsed.score >= 70,
+      source: 'gemini',
+      model: GEMINI_TEXT_MODEL,
+    });
   } catch (err: any) {
-    console.error('Project review error:', err);
-    return res.json(getFallbackProjectFeedback(req.body.craftCategory, req.body.lessonTitle, req.body.projectDescription));
+    return respondWithGeminiError(res, 'project review', err);
   }
 });
 
-// Text-to-Speech endpoint.
-// 1. Gemini TTS (gemini-3.8-flash-lite-tts) when GEMINI_API_KEY is set.
-// 2. Otherwise (or if Gemini fails) a free Bangla voice: Google Translate's speech service, fetched by this
-//    server so it works in every browser. Unofficial and needs internet; the browser's own Bangla voice is the last fallback.
+// Bangla text-to-speech stays server-side so the Gemini API key is never sent to the browser.
 app.post('/api/ai/text-to-speech', async (req, res) => {
   const { text } = req.body || {};
   if (!text || typeof text !== 'string') {
@@ -194,222 +479,161 @@ app.post('/api/ai/text-to-speech', async (req, res) => {
     .trim()
     .slice(0, 800);
 
-  if (ai) {
-    try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash-lite-tts',
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                text: cleanText,
-                speechMetadata: {
-                  style: 'Warm, encouraging, respectful Bengali rural handicraft mentor and teacher',
-                },
-              },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: 'Kore' },
-            },
-          },
-        },
-      });
-
-      const inline = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-      if (inline?.data) {
-        const mime = inline.mimeType || 'audio/wav';
-        // Unary TTS returns a complete WAV file; raw L16 PCM (streaming/older models) needs a WAV header.
-        const audio = /L16|pcm/i.test(mime) ? pcmToWavBase64(inline.data, Number(/rate=(\d+)/.exec(mime)?.[1]) || 24000) : inline.data;
-        return res.json({ audioDataUrl: `data:audio/wav;base64,${audio}`, source: 'gemini' });
-      }
-    } catch (err: any) {
-      console.error('Gemini TTS error, trying the free Bangla voice:', err?.message || err);
-    }
+  if (!ai) {
+    return res.status(503).json({
+      error: 'বাংলা ভয়েসের জন্য সার্ভারে GEMINI_API_KEY সেট করা নেই।',
+      source: 'unavailable',
+    });
   }
 
-  const audioUrls = await freeBanglaSpeech(cleanText);
-  if (audioUrls) return res.json({ audioUrls, source: 'google-translate' });
-  return res.json({ audioDataUrl: null, message: 'No server voice available; fallback to browser speech' });
+  try {
+    const interaction = await measuredGeminiRequest(
+      res.locals.requestId,
+      'speech_generation',
+      Buffer.byteLength(cleanText, 'utf8'),
+      () => ai!.interactions.create({
+        model: GEMINI_TTS_MODEL,
+        input: [{
+        type: 'user_input',
+        content: [{
+          type: 'text',
+          text: cleanText,
+          annotations: [{
+            type: 'speech_metadata',
+            style: 'Speak in natural, warm Bangladeshi Bangla. Use a gentle, clear pace for a beginner craft learner.',
+          }],
+        }],
+      }],
+      response_format: { type: 'audio' },
+      store: false,
+        generation_config: {
+          speech_config: [{
+            voice: 'Kore',
+            language: /[\u0980-\u09ff]/.test(cleanText) ? 'bn-BD' : 'en-US',
+          }],
+        },
+      }),
+    );
+    const audio = interaction.output_audio;
+    if (!audio?.data) {
+      return res.status(502).json({ error: 'Gemini বাংলা অডিও তৈরি করতে পারেনি।' });
+    }
+    const mimeType = audio.mime_type?.split(';')[0].trim().toLowerCase();
+    const supportedAudioTypes = new Set([
+      'audio/wav',
+      'audio/mpeg',
+      'audio/ogg',
+      'audio/mp4',
+      'audio/webm',
+      'audio/aac',
+    ]);
+    if (
+      !mimeType ||
+      !supportedAudioTypes.has(mimeType) ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(audio.data)
+    ) {
+      return res.status(502).json({
+        error: 'Gemini এমন অডিও তৈরি করেছে যা এই অ্যাপে চালানো যাচ্ছে না।',
+        source: 'unavailable',
+      });
+    }
+    if (
+      mimeType === 'audio/wav' &&
+      (() => {
+        const bytes = Buffer.from(audio.data, 'base64');
+        return bytes.length < 12 || bytes.toString('ascii', 0, 4) !== 'RIFF' || bytes.toString('ascii', 8, 12) !== 'WAVE';
+      })()
+    ) {
+      return res.status(502).json({
+        error: 'Gemini-এর WAV অডিও ফাইলটি সঠিক নয়। আবার চেষ্টা করুন।',
+        source: 'unavailable',
+      });
+    }
+    return res.json({
+      audioDataUrl: `data:${mimeType};base64,${audio.data}`,
+      source: 'gemini',
+      model: GEMINI_TTS_MODEL,
+    });
+  } catch (error: any) {
+    return respondWithGeminiError(res, 'speech generation', error);
+  }
 });
 
-// ---------------------------------------------------------------- free Bangla voice
-// Overridable for testing or a self-hosted mirror (comma-separated).
-const BANGLA_TTS_URLS = (process.env.BANGLA_TTS_URL || 'https://translate.google.com/translate_tts,https://translate.googleapis.com/translate_tts')
-  .split(',')
-  .map((url) => url.trim())
-  .filter(Boolean);
-const TTS_PIECE_LIMIT = 180; // the service accepts about 200 characters per request
-const ttsCache = new Map<string, string[]>();
-
-/** Splits text at sentence ends (।?!.), then commas, then spaces, into pieces the speech service accepts. */
-function splitForSpeech(text: string): string[] {
-  const pieces: string[] = [];
-  const push = (part: string) => {
-    let rest = part.trim();
-    while (rest.length > TTS_PIECE_LIMIT) {
-      const window = rest.slice(0, TTS_PIECE_LIMIT);
-      const cut = Math.max(window.lastIndexOf(','), window.lastIndexOf(' '));
-      const at = cut > TTS_PIECE_LIMIT / 3 ? cut + 1 : TTS_PIECE_LIMIT;
-      pieces.push(rest.slice(0, at).trim());
-      rest = rest.slice(at).trim();
-    }
-    if (rest) pieces.push(rest);
-  };
-  let current = '';
-  for (const sentence of text.split(/(?<=[।?!.])\s+/)) {
-    if ((current + ' ' + sentence).trim().length <= TTS_PIECE_LIMIT) {
-      current = (current + ' ' + sentence).trim();
-    } else {
-      if (current) push(current);
-      current = sentence;
-    }
-  }
-  if (current) push(current);
-  return pieces;
-}
-
-async function speakPiece(piece: string): Promise<string | null> {
-  for (const base of BANGLA_TTS_URLS) {
-    const client = base.includes('googleapis') ? 'gtx' : 'tw-ob';
-    const url = `${base}?ie=UTF-8&tl=bn&client=${client}&ttsspeed=0.9&q=${encodeURIComponent(piece)}`;
-    try {
-      const response = await fetch(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36',
-          Referer: 'https://translate.google.com/',
-        },
-        signal: AbortSignal.timeout(8000),
-      });
-      const type = response.headers.get('content-type') || '';
-      if (!response.ok || !/audio|mpeg|octet-stream/.test(type)) continue;
-      const audio = Buffer.from(await response.arrayBuffer());
-      if (audio.length < 100) continue;
-      return `data:audio/mpeg;base64,${audio.toString('base64')}`;
-    } catch {
-      /* try the next address */
-    }
-  }
-  return null;
-}
-
-/** One MP3 per piece, played in order by the browser. Null when the service can't be reached. */
-async function freeBanglaSpeech(text: string): Promise<string[] | null> {
-  if (!text) return null;
-  const cached = ttsCache.get(text);
-  if (cached) return cached;
-  const pieces = splitForSpeech(text);
-  const audio = await Promise.all(pieces.map(speakPiece));
-  if (audio.some((clip) => !clip)) {
-    console.warn('Free Bangla voice unavailable (no internet, or the service refused the request).');
-    return null;
-  }
-  const urls = audio as string[];
-  if (ttsCache.size >= 50) ttsCache.delete(ttsCache.keys().next().value as string);
-  ttsCache.set(text, urls);
-  return urls;
-}
-
-// Audio Transcription endpoint (gemini-3.5-transcribe)
+// Browser speech recognition is preferred; this route transcribes recorded audio after browser service failures.
 app.post('/api/ai/transcribe', async (req, res) => {
   try {
-    const { audioBase64, mimeType = 'audio/webm' } = req.body;
-    if (!audioBase64) {
+    const { audioBase64, mimeType = 'audio/webm' } = req.body || {};
+    if (typeof audioBase64 !== 'string' || !audioBase64) {
       return res.status(400).json({ error: 'Audio data is required' });
     }
+    if (audioBase64.length > 9_000_000) {
+      return res.status(413).json({ error: 'অডিওটি বেশি বড়। ৩০ সেকেন্ডের মধ্যে আবার রেকর্ড করুন।' });
+    }
     if (!ai) {
-      // Never invent a transcription: tell the user voice typing is not available.
       return res.status(503).json({
         error: 'ভয়েস টাইপিং এখন চালু নেই (সার্ভারে GEMINI_API_KEY সেট করা হয়নি)। প্রশ্নটি লিখে পাঠান, অথবা Chrome ব্রাউজারে মাইক্রোফোন ব্যবহার করুন।',
+        source: 'unavailable',
       });
     }
 
-    const cleanData = audioBase64.includes('base64,')
-      ? audioBase64.split('base64,')[1]
-      : audioBase64;
+    const dataUrlMatch = audioBase64.match(/^data:(audio\/[^;]+);base64,(.+)$/i);
+    const cleanData = dataUrlMatch ? dataUrlMatch[2] : audioBase64;
+    const contentType = (dataUrlMatch?.[1] || mimeType).split(';')[0].trim().toLowerCase();
+    const supportedAudioTypes = new Set([
+      'audio/webm',
+      'audio/ogg',
+      'audio/mp4',
+      'audio/wav',
+      'audio/mpeg',
+      'audio/aac',
+      'audio/flac',
+      'audio/opus',
+    ]);
+    if (!supportedAudioTypes.has(contentType)) {
+      return res.status(415).json({
+        error: 'এই অডিও ফরম্যাটটি সমর্থিত নয়। আবার রেকর্ড করুন বা লিখে প্রশ্ন করুন।',
+      });
+    }
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleanData)) {
+      return res.status(400).json({ error: 'অডিও ডেটা পড়া যায়নি। আবার রেকর্ড করুন।' });
+    }
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.5-transcribe',
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType,
-              data: cleanData,
-            },
+    const interaction = await measuredGeminiRequest(
+      res.locals.requestId,
+      'transcription',
+      Math.ceil(cleanData.length * 0.75),
+      () => ai!.interactions.create({
+        model: GEMINI_TRANSCRIPTION_MODEL,
+        input: [{
+        type: 'audio',
+        data: cleanData,
+        mime_type: contentType,
+      }],
+      store: false,
+        generation_config: {
+          transcription_config: {
+            language_codes: ['bn-BD', 'en-US'],
           },
-          {
-            text: 'Transcribe this spoken Bengali audio recording into clear standard Bengali text accurately. Return only the transcribed Bangla words.',
-          },
-        ],
-      },
-    });
+        },
+      }),
+    );
 
+    const transcription = interaction.output_text?.trim();
+    if (!transcription) {
+      return res.status(502).json({
+        error: 'কথাটি স্পষ্টভাবে লেখা যায়নি। আবার বলুন, অথবা লিখে প্রশ্ন করুন।',
+        source: 'unavailable',
+      });
+    }
     return res.json({
-      transcription: (response.text || '').trim(),
+      transcription,
+      source: 'gemini',
+      model: GEMINI_TRANSCRIPTION_MODEL,
     });
   } catch (err: any) {
-    console.error('Gemini Audio transcription error:', err);
-    return res.status(500).json({ error: 'ভয়েস থেকে লেখা তৈরি করা যায়নি। আবার চেষ্টা করুন বা লিখে প্রশ্ন করুন।' });
+    return respondWithGeminiError(res, 'audio transcription', err);
   }
 });
-
-/** Wraps headerless 16-bit mono PCM in a WAV (RIFF) header so browsers can play it. */
-function pcmToWavBase64(pcmBase64: string, sampleRate: number): string {
-  const pcm = Buffer.from(pcmBase64, 'base64');
-  const header = Buffer.alloc(44);
-  header.write('RIFF', 0);
-  header.writeUInt32LE(36 + pcm.length, 4);
-  header.write('WAVE', 8);
-  header.write('fmt ', 12);
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20); // PCM
-  header.writeUInt16LE(1, 22); // mono
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(sampleRate * 2, 28); // byte rate
-  header.writeUInt16LE(2, 32); // block align
-  header.writeUInt16LE(16, 34); // bits per sample
-  header.write('data', 36);
-  header.writeUInt32LE(pcm.length, 40);
-  return Buffer.concat([header, pcm]).toString('base64');
-}
-
-function getFallbackCraftAdvice(prompt: string, craft?: string, lesson?: string): string {
-  const p = (prompt || '').toLowerCase();
-  if (p.includes('নকশি') || p.includes('কাঁথা') || p.includes('সেলাই') || p.includes('সুঁই')) {
-    return `নকশি কাঁথার চমৎকার কাজ করার জন্য কয়েকটি জরুরি পরামর্শ:\n\n১. **সুতা ও কাপড়ের টান:** কাঁথা ফোঁড় দেওয়ার সময় সুতার টান মাঝারি রাখুন। বেশি শক্ত করে টানলে কাপড় কুঁচকে যাবে, আবার আলগা হলে বুনন ঢিলে হবে।\n২. **রঙ পাকা করা:** সুতি লাছি সুতা ব্যবহারের আগে হালকা গরম পানিতে লবণ ও ফিটকিরি দিয়ে ভিজিয়ে ছায়ায় শুকিয়ে নিলে রঙ উঠবে না।\n৩. **মোটিফের সমতা:** পদ্ম বা ময়ূর আঁকার সময় চারপাশের বর্ডার থেকে সমদূরত্ব বজায় রেখে নকশা ট্রেস করুন।\n\nআপনি নিয়মিত চর্চা চালিয়ে যান, আপনার হাতের কাজ খুব সুন্দর হবে!`;
-  }
-  if (p.includes('হোগলা') || p.includes('পাতা') || p.includes('শুকানো')) {
-    return `হোগলা পাতার হস্তশিল্পের জন্য গুরুত্বপূর্ণ কৌশল:\n\n১. **পাতা প্রক্রিয়াজাতকরণ:** হোগলা পাতা রোদে ২-৩ দিন শুকিয়ে নিতে হয়। বুননের ঠিক আগে সামান্য পানির ছিটা দিয়ে নরম করে নিন, এতে ভাঙবে না।\n২. **গোড়া ও আগার বিন্যাস:** প্রতিটি বেণি বা বোনার সময় সমান্তরাল পাতা ব্যবহার করুন।\n৩. **সংরক্ষণ:** বর্ষাকালে ছত্রাক থেকে বাঁচাতে শুষ্ক ও বাতাস চলাচলের স্থানে ঝুলিয়ে রাখুন।`;
-  }
-  if (p.includes('পাট') || p.includes('জুট') || p.includes('রঙ')) {
-    return `পাটের হস্তশিল্পে উচ্চ মান নিশ্চিত করার উপায়:\n\n১. **আঁশ বাছাই:** ভালো মানের তোষা পাট নির্বাচন করুন যা উজ্জ্বল ও নরম।\n২. **সুতা তৈরি:** টুইস্টিং করার সময় খেয়াল রাখুন যেন কোথাও মোটা বা চিকন না হয়।\n৩. **পরিবেশবান্ধব রঙ:** প্রাকৃতিক বা ভালো মানের ভ্যাট ডাই ব্যবহার করলে বিদেশে রপ্তানির ভালো সুযোগ থাকে।`;
-  }
-  return `শিল্পশিখা এআই সহায়িকায় স্বাগতম!\n\nহস্তশিল্পের মান ভালো রাখার মূল চাবিকাঠি হলো ধৈর্য ও নিয়মিত অনুশীলন।\n• কাঁচামাল শুকনা ও পরিষ্কার রাখুন\n• মাপজোখ সঠিক স্কেলে করুন\n• ফিনিশিং ও ধারের সেলাই মজবুত করুন\n\nনির্দিষ্ট কোনো ধাপ বা উপাদানের বিষয়ে জানতে চাইলে প্রশ্ন করতে পারেন!`;
-}
-
-function getFallbackProjectFeedback(craft?: string, lesson?: string, desc?: string) {
-  return {
-    score: 88,
-    isApproved: true,
-    strengths: [
-      'বুননের সমতা ও ফিনিশিং অত্যন্ত নিখুঁত হয়েছে।',
-      'ঐতিহ্যবাহী রঙের ব্যবহার ও প্রান্তিক বাঁধন চমৎকার।',
-      'পাইকারি বাজারের মানদণ্ডের উপযোগী সুষম রূপ।',
-    ],
-    areasForImprovement: [
-      'কোণার সেলাই বা প্রান্তিক ভাঁজগুলো আরও সামান্য টানটান করা যেতে পারে।',
-    ],
-    overallFeedback: `অভিনন্দন! আপনার জমা দেওয়া কাজটি চমৎকার হয়েছে। উপকরণ নির্বাচনে সঠিক যত্ন ও ধৈর্যের প্রমাণ স্পষ্ট। আপনার কাজ পাইকারি ক্রেতাদের পছন্দ হবে। শুভকামনা!`,
-    badgeEarned: 'দক্ষ কারুশিল্পী (Verified Craft)',
-  };
-}
-
 // Vite middleware in dev or static files in production
 async function startServer() {
   // `npm start` passes --production (works on Windows too, unlike NODE_ENV=production in the script).

@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import { PRACTICAL_PROJECTS, LESSONS } from '../../data/craftData';
-import { reviewProjectWithAi } from '../../services/aiService';
+import { AiProjectReview, reviewProjectWithAi } from '../../services/aiService';
 import {
   X,
   Upload,
@@ -27,7 +27,21 @@ export const ProjectSubmissionModal: React.FC = () => {
   const [description, setDescription] = useState('');
   const [photoPreview, setPhotoPreview] = useState<string>('');
   const [isAiEvaluating, setIsAiEvaluating] = useState(false);
-  const [evaluationResult, setEvaluationResult] = useState<any | null>(null);
+  const [evaluationResult, setEvaluationResult] = useState<AiProjectReview | null>(null);
+  const [evaluationError, setEvaluationError] = useState<string | null>(null);
+  const [photoError, setPhotoError] = useState<string | null>(null);
+  const [isManualSubmissionQueued, setIsManualSubmissionQueued] = useState(false);
+
+  useEffect(() => {
+    if (activeProjectLessonId) {
+      setDescription('');
+      setPhotoPreview('');
+      setEvaluationResult(null);
+      setEvaluationError(null);
+      setPhotoError(null);
+      setIsManualSubmissionQueued(false);
+    }
+  }, [activeProjectLessonId]);
 
   if (!activeProjectLessonId) return null;
 
@@ -42,29 +56,65 @@ export const ProjectSubmissionModal: React.FC = () => {
 
   const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        setPhotoPreview(reader.result as string);
-      };
-      reader.readAsDataURL(file);
+    if (!file) return;
+    setPhotoError(null);
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setPhotoPreview('');
+      setPhotoError('শুধু JPG, PNG বা WebP ছবি জমা দিন।');
+      e.target.value = '';
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setPhotoPreview('');
+      setPhotoError('ছবির আকার ৫MB-এর কম হতে হবে।');
+      e.target.value = '';
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') setPhotoPreview(reader.result);
+      else setPhotoError('ছবিটি পড়া যায়নি। অন্য ছবি বেছে নিন।');
+    };
+    reader.onerror = () => setPhotoError('ছবিটি পড়া যায়নি। অন্য ছবি বেছে নিন।');
+    reader.readAsDataURL(file);
+  };
+
+  const useSamplePhoto = async (sampleUrl: string) => {
+    setPhotoError(null);
+    try {
+      const response = await fetch(sampleUrl);
+      if (!response.ok) throw new Error('Sample image could not be loaded.');
+      const blob = await response.blob();
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(blob.type) || blob.size > 5 * 1024 * 1024) {
+        throw new Error('Sample image is not a supported image under 5MB.');
+      }
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => typeof reader.result === 'string'
+          ? resolve(reader.result)
+          : reject(new Error('Sample image could not be read.'));
+        reader.onerror = () => reject(new Error('Sample image could not be read.'));
+        reader.readAsDataURL(blob);
+      });
+      setPhotoPreview(dataUrl);
+    } catch {
+      setPhotoError('নমুনা ছবিটি লোড করা যায়নি। নিজের ছবি আপলোড করুন।');
     }
   };
 
-  const useSamplePhoto = (sampleUrl: string) => {
-    setPhotoPreview(sampleUrl);
-  };
-
   const handleSubmit = async () => {
-    if (!description.trim() || !photoPreview) return;
+    if (!description.trim() || !photoPreview || isManualSubmissionQueued || evaluationResult) return;
 
+    setEvaluationError(null);
     setIsAiEvaluating(true);
     try {
       const aiFeedback = await reviewProjectWithAi(
-        currentLesson?.titleBn || 'হস্তশিল্প',
-        project.titleBn,
+        currentLesson?.categoryId || 'হস্তশিল্প',
+        currentLesson?.titleBn || project.titleBn,
         description,
-        photoPreview
+        photoPreview,
+        [project.instructionsBn, ...project.requirementsBn]
       );
 
       setEvaluationResult(aiFeedback);
@@ -80,19 +130,39 @@ export const ProjectSubmissionModal: React.FC = () => {
         projectTitle: project.titleBn,
         description,
         photoUrl: photoPreview,
-        status: aiFeedback.isApproved ? 'approved' : 'rejected',
-        score: aiFeedback.score || 85,
+        status: 'pending',
+        assessmentSource: 'gemini',
+        score: aiFeedback.score,
         aiFeedback,
-        trainerFeedback: aiFeedback.isApproved
-          ? 'এআই প্রিলিমিনারি মূল্যায়নে উত্তীর্ণ হয়েছে। প্রশিক্ষক দ্বারা স্বত্ব যাচাইকৃত।'
-          : 'কিছু ত্রুটি পাওয়া গেছে। পরামর্শ অনুযায়ী সংশোধন করে পুনরায় জমা দিন।',
-        reviewedAt: new Date().toLocaleDateString('bn-BD', { year: 'numeric', month: 'long', day: 'numeric' }),
       });
     } catch (err) {
-      console.error(err);
+      setEvaluationError(
+        err instanceof Error
+          ? err.message
+          : 'Gemini প্রকল্পটি পর্যালোচনা করতে পারেনি। আবার চেষ্টা করুন।'
+      );
     } finally {
       setIsAiEvaluating(false);
     }
+  };
+
+  const handleSubmitForTrainerWithoutAi = () => {
+    if (!description.trim() || !photoPreview || isAiEvaluating || isManualSubmissionQueued || evaluationResult) return;
+
+    addSubmission({
+      projectId: project.id,
+      lessonId: activeProjectLessonId,
+      userId: currentUser.id,
+      userName: currentUser.banglaName || currentUser.name,
+      userPhone: currentUser.phone,
+      craftCategory: currentLesson?.categoryId || 'হস্তশিল্প',
+      projectTitle: project.titleBn,
+      description,
+      photoUrl: photoPreview,
+      status: 'pending',
+      assessmentSource: 'not_run',
+    });
+    setIsManualSubmissionQueued(true);
   };
 
   return (
@@ -158,11 +228,16 @@ export const ProjectSubmissionModal: React.FC = () => {
                   <div>
                     <h4 className="font-bold text-sm">
                       {evaluationResult.isApproved
-                        ? 'অভিনন্দন! প্রকল্প সফলভাবে উত্তীর্ণ 🎉'
-                        : 'সংশোধনের সুপারিশসহ পর্যালোচনা সম্পন্ন'}
+                        ? 'প্রাথমিক এআই পর্যালোচনায় ভালো অগ্রগতি'
+                        : 'প্রাথমিক এআই পর্যালোচনায় সংশোধনের পরামর্শ'}
                     </h4>
                     <p className="text-xs text-stone-600">
-                      স্কোর: <span className="font-bold text-stone-900">{evaluationResult.score}%</span> · ব্যাজ: {evaluationResult.badgeEarned}
+                      প্রাথমিক স্কোর: <span className="font-bold text-stone-900">{evaluationResult.score}%</span> · প্রস্তাবিত ব্যাজ: {evaluationResult.badgeEarned}
+                    </p>
+                    <p className="text-[10px] font-semibold text-stone-500">
+                      {evaluationResult.source === 'gemini'
+                        ? `Gemini${evaluationResult.model ? ` · ${evaluationResult.model}` : ''}`
+                        : 'উৎস যাচাই করা যায়নি'}
                     </p>
                   </div>
                 </div>
@@ -198,6 +273,24 @@ export const ProjectSubmissionModal: React.FC = () => {
             </div>
           )}
 
+          {photoError && (
+            <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs leading-relaxed text-red-900">
+              {photoError}
+            </div>
+          )}
+
+          {evaluationError && (
+            <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs leading-relaxed text-red-900">
+              {evaluationError}
+            </div>
+          )}
+
+          {isManualSubmissionQueued && (
+            <div role="status" className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs leading-relaxed text-amber-950">
+              Gemini মূল্যায়ন চালানো হয়নি। ছবি ও বিবরণ প্রশিক্ষকের হাতে পর্যালোচনার জন্য জমা হয়েছে; কোনো AI স্কোর তৈরি করা হয়নি।
+            </div>
+          )}
+
           {/* Form: Photo Upload + Description */}
           <div className="space-y-4">
             {/* Photo Upload Slot */}
@@ -226,7 +319,7 @@ export const ProjectSubmissionModal: React.FC = () => {
                   <div className="border-2 border-dashed border-stone-300 rounded-2xl p-6 text-center hover:border-amber-700/60 transition-colors bg-stone-50/50">
                     <input
                       type="file"
-                      accept="image/*"
+                      accept="image/jpeg,image/png,image/webp"
                       id="project-photo"
                       onChange={handlePhotoUpload}
                       className="hidden"
@@ -251,7 +344,7 @@ export const ProjectSubmissionModal: React.FC = () => {
                   {project.sampleImageUrl && (
                     <button
                       type="button"
-                      onClick={() => useSamplePhoto(project.sampleImageUrl!)}
+                      onClick={() => void useSamplePhoto(project.sampleImageUrl!)}
                       className="w-full py-2 px-3 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold rounded-xl border border-amber-200 transition-colors flex items-center justify-center gap-1.5"
                     >
                       <ImageIcon className="w-3.5 h-3.5" />
@@ -295,10 +388,25 @@ export const ProjectSubmissionModal: React.FC = () => {
                       className={`px-2 py-0.5 rounded text-[11px] font-bold ${
                         sub.status === 'approved'
                           ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-amber-100 text-amber-900'
+                          : sub.status === 'rejected'
+                            ? 'bg-red-100 text-red-800'
+                            : 'bg-amber-100 text-amber-900'
                       }`}
                     >
-                      {sub.status === 'approved' ? 'অনুমোদিত' : 'পর্যালোচনাধীন'} ({sub.score}%)
+                      {sub.status === 'approved'
+                        ? 'প্রশিক্ষক অনুমোদিত'
+                        : sub.status === 'rejected'
+                          ? 'সংশোধন প্রয়োজন'
+                          : 'প্রশিক্ষক পর্যালোচনা অপেক্ষমাণ'}
+                      {sub.score !== undefined
+                        ? sub.assessmentSource === 'gemini'
+                          ? ` · Gemini ${sub.score}%`
+                          : sub.assessmentSource === 'demo-seed'
+                            ? ` · ডেমো নমুনা ${sub.score}%`
+                            : ' · স্কোরের উৎস যাচাই হয়নি'
+                        : sub.assessmentSource === 'not_run'
+                          ? ' · AI মূল্যায়ন চালানো হয়নি'
+                          : ''}
                     </span>
                   </div>
                 ))}
@@ -308,7 +416,7 @@ export const ProjectSubmissionModal: React.FC = () => {
         </div>
 
         {/* Footer Actions */}
-        <div className="p-4 bg-stone-50 border-t border-stone-200 flex items-center justify-between">
+        <div className="p-4 bg-stone-50 border-t border-stone-200 flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2">
           <button
             onClick={() => setActiveProjectLessonId(null)}
             className="px-4 py-2 bg-stone-200 hover:bg-stone-300 text-stone-800 font-semibold text-xs rounded-xl transition-colors"
@@ -316,23 +424,33 @@ export const ProjectSubmissionModal: React.FC = () => {
             বন্ধ করুন
           </button>
 
-          <button
-            disabled={!photoPreview || !description.trim() || isAiEvaluating}
-            onClick={handleSubmit}
-            className="px-5 py-2.5 bg-amber-800 hover:bg-amber-900 text-white font-bold text-xs rounded-xl shadow transition-all disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2 active:scale-95"
-          >
-            {isAiEvaluating ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin text-amber-200" />
-                <span>এআই কারুশিল্প মূল্যায়ন চলছে...</span>
-              </>
-            ) : (
-              <>
-                <Sparkles className="w-4 h-4 text-amber-300" />
-                <span>এআই পর্যালোচনা ও জমা দিন</span>
-              </>
-            )}
-          </button>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <button
+              disabled={!photoPreview || !description.trim() || isAiEvaluating || isManualSubmissionQueued || Boolean(evaluationResult)}
+              onClick={handleSubmitForTrainerWithoutAi}
+              className="px-4 py-2.5 bg-white hover:bg-amber-50 text-amber-900 border border-amber-300 font-semibold text-xs rounded-xl transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {isManualSubmissionQueued ? 'প্রশিক্ষকের পর্যালোচনার জন্য জমা হয়েছে' : 'Gemini ছাড়া প্রশিক্ষকের কাছে জমা দিন'}
+            </button>
+
+            <button
+              disabled={!photoPreview || !description.trim() || isAiEvaluating || isManualSubmissionQueued || Boolean(evaluationResult)}
+              onClick={handleSubmit}
+              className="px-5 py-2.5 bg-amber-800 hover:bg-amber-900 text-white font-bold text-xs rounded-xl shadow transition-all disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2 active:scale-95"
+            >
+              {isAiEvaluating ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin text-amber-200" />
+                  <span>এআই কারুশিল্প মূল্যায়ন চলছে...</span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="w-4 h-4 text-amber-300" />
+                  <span>এআই পর্যালোচনা ও জমা দিন</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
     </div>

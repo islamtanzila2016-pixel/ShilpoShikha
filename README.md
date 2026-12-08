@@ -23,7 +23,21 @@ npm run dev                             # http://localhost:3000
 
 Production: `npm run build`, then `npm start` (serves `dist/`; keep FastAPI running). Images live in `public/images/`.
 
-Optional: set `GEMINI_API_KEY` in `.env.local` for the AI tutor (without it, built-in fallback answers are used) and `BACKEND_URL` if FastAPI is not on `http://127.0.0.1:8000`.
+Set `GEMINI_API_KEY` in the repository-root `.env.local` for Gemini text chat, project review, transcription, and speech synthesis. The key is loaded by the Node/Express server and is never exposed to browser code. Restart the Node server after changing it. If the key is missing or Gemini fails, AI requests show an error instead of presenting local content as a Gemini response. `BACKEND_URL` may be set if FastAPI is not on `http://127.0.0.1:8000`.
+
+The Node server retries only explicit Gemini HTTP 429 rate-limit and HTTP 503 overload responses, with at most three total attempts, exponential backoff and jitter. It honors `Retry-After` when it falls within the bounded wait window; permanent quota exhaustion without a retry hint, timeouts, network errors, and other statuses are not retried. Chat and project review share the configured text model; transcription and TTS use separate models under the same API project. Text-mode replies do not automatically request TTS; voice mode can speak replies automatically, and replay reuses a small in-memory audio cache.
+
+The Node server logs request IDs and elapsed time for HTTP and Gemini operations, plus operation/model, payload size, and sanitized failure status/category. These logs do not include prompts, transcripts, image/audio contents, or API keys.
+
+### Bangla AI teacher: text and voice
+
+The tutor keeps recent turns in the open chat and sends the selected craft category and lesson with each question. Gemini replies in English, natural Bangladeshi Bangla, or a code-switched mix matching the learner. The UI identifies Gemini replies and any legacy local fallback separately. Learners can switch between text and voice input. Voice recordings are processed for transcription only, shown in an editable field, and sent to the tutor only after the learner presses Send; recordings are held temporarily for transcription and are not saved by the app.
+
+The microphone uses browser speech recognition with the `bn-BD` locale when available. If the browser speech service returns a network/service error, the app records a short utterance and sends it to Gemini 3.5 Transcribe with Bangla and English language hints. The transcript remains editable and is not sent to chat until the learner confirms it. Gemini TTS (`gemini-3.8-flash-tts`) generates speech on the server when `GEMINI_API_KEY` is configured; playback supports pause, resume, stop, and replay. If server TTS is unavailable, the UI identifies any device voice as local speech, not Gemini audio. Bangla fallback playback requires an exact `bn-BD` device voice; English fallback is used only for English-only text.
+
+Gemini TTS audio is validated as a supported audio data URL before playback; WAV responses are checked for a RIFF/WAVE header. A successful API response confirms audio generation only, not that a physical device speaker played it audibly. Bangla STT should likewise be confirmed with real Bangla speech on the target microphone and device before being considered production-verified.
+
+Google Cloud Speech-to-Text currently lists Bengali (Bangladesh), `bn-BD`, with the `chirp_2` model. Google Cloud Text-to-Speech lists Bengali (India), `bn-IN`, voices but no Bangladesh-specific `bn-BD` voice; this app therefore uses Gemini's Bangla TTS and requests the `bn-BD` language with a Bangladesh-Bangla style instruction instead of silently using `bn-IN`. The model supports Bangla, but its Bangladesh accent should be evaluated with local speakers before production use.
 
 ### MySQL / MariaDB
 
@@ -59,7 +73,7 @@ A learner creates an artisan profile with skills and certificates and requests s
 
 Delivery is ৳120 (Dhaka) / ৳220 (Chattogram) / ৳300 (other districts) + ৳15 per piece; the advance is 50% of the product subtotal and the balance is paid after delivery. Payments are simulated; no money moves.
 
-Learning (courses, quizzes, projects, course certificates), notifications and the NID check are browser-only demos in this version.
+Learning (courses, quizzes, projects, course certificates), notifications and the NID check are browser-only demos in this version. AI project scores and feedback are preliminary; submissions remain pending until a trainer makes the final assessment.
 
 ## Checks
 

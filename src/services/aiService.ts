@@ -3,102 +3,212 @@ export interface AiChatMessage {
   sender: 'user' | 'ai';
   text: string;
   timestamp: string;
+  source?: 'gemini' | 'fallback';
+  model?: string;
+}
+
+export interface AiChatReply {
+  reply: string;
+  source: 'gemini' | 'fallback';
+  model?: string;
+}
+
+export interface AiProjectReview {
+  score: number;
+  isApproved: boolean;
+  strengths: string[];
+  areasForImprovement: string[];
+  overallFeedback: string;
+  badgeEarned: string;
+  source: 'gemini';
+  model?: string;
 }
 
 let activeAudio: HTMLAudioElement | null = null;
 let speechSession = 0; // bumped on every new or stopped playback, so late audio from an old request is ignored
+let speechPaused = false;
+const generatedSpeechCache = new Map<string, string>();
+const MAX_CACHED_SPEECH_RESPONSES = 5;
+const pendingJsonRequests = new Map<string, Promise<Record<string, unknown>>>();
+
+function isPlayableAudioDataUrl(value: unknown): value is string {
+  return typeof value === 'string' &&
+    /^data:audio\/(?:wav|mpeg|ogg|mp4|webm|aac);base64,[A-Za-z0-9+/]+={0,2}$/i.test(value);
+}
+
+function cacheGeneratedSpeech(text: string, audioDataUrl: string) {
+  generatedSpeechCache.delete(text);
+  generatedSpeechCache.set(text, audioDataUrl);
+  if (generatedSpeechCache.size > MAX_CACHED_SPEECH_RESPONSES) {
+    const oldestText = generatedSpeechCache.keys().next().value;
+    if (oldestText) generatedSpeechCache.delete(oldestText);
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+async function postJson(
+  url: string,
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+  fallbackError: string
+): Promise<Record<string, unknown>> {
+  const key = `${url}:${JSON.stringify(payload)}`;
+  const existingRequest = pendingJsonRequests.get(key);
+  if (existingRequest) return existingRequest;
+
+  const request = postJsonOnce(url, payload, timeoutMs, fallbackError);
+  pendingJsonRequests.set(key, request);
+  try {
+    return await request;
+  } finally {
+    if (pendingJsonRequests.get(key) === request) pendingJsonRequests.delete(key);
+  }
+}
+
+async function postJsonOnce(
+  url: string,
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+  fallbackError: string
+): Promise<Record<string, unknown>> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  const requestId = crypto.randomUUID();
+  const startedAt = performance.now();
+  try {
+    let response: Response;
+    try {
+      console.info(JSON.stringify({
+        event: 'ai.request.start',
+        requestId,
+        path: url,
+      }));
+      response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Request-ID': requestId },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      console.warn(JSON.stringify({
+        event: 'ai.request.complete',
+        requestId,
+        path: url,
+        outcome: 'network_error',
+        durationMs: Math.round(performance.now() - startedAt),
+      }));
+      if (controller.signal.aborted) {
+        throw new Error('অনুরোধে সময় শেষ হয়েছে। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।');
+      }
+      throw new Error(fallbackError, { cause: error });
+    }
+
+    console.info(JSON.stringify({
+      event: 'ai.request.complete',
+      requestId: response.headers.get('x-request-id') || requestId,
+      path: url,
+      status: response.status,
+      durationMs: Math.round(performance.now() - startedAt),
+    }));
+    const data: unknown = await response.json().catch(() => null);
+    if (!response.ok) {
+      const message = isRecord(data) && typeof data.error === 'string'
+        ? data.error
+        : fallbackError;
+      throw new Error(message);
+    }
+    if (!isRecord(data)) {
+      throw new Error('সার্ভার থেকে সঠিক উত্তর পাওয়া যায়নি। আবার চেষ্টা করুন।');
+    }
+    return data;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
 export async function askCraftAi(
   prompt: string,
   craftCategory?: string,
   lessonTitle?: string,
   history?: { sender: 'user' | 'ai'; text: string }[]
-): Promise<string> {
-  try {
-    const res = await fetch('/api/ai/ask-craft', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        prompt,
-        craftCategory,
-        lessonTitle,
-        history,
-      }),
-    });
-
-    if (!res.ok) {
-      throw new Error(`Server returned ${res.status}`);
-    }
-
-    const data = await res.json();
-    return data.reply || 'দুঃখিত, কোনো উত্তর পাওয়া যায়নি। আবার চেষ্টা করুন।';
-  } catch (err: any) {
-    console.warn('Craft AI call failed, using local domain knowledge:', err);
-    // Instant fallback if network fails
-    if (prompt.includes('সুঁই') || prompt.includes('সেলাই') || prompt.includes('কাঁথা')) {
-      return `নকশি কাঁথা সেলাইয়ের জন্য ৭ বা ৮ নম্বর সুঁই সবচেয়ে উপযুক্ত। সুঁইয়ে সুতা পরিয়ে কাপড়ের দুই স্তরের মাঝখান থেকে ফোঁড় শুরু করুন যাতে পেছনের দিকে গিঁট না দেখা যায়। সুতা বেশি শক্ত করে টানবেন না, টান স্বাভাবিক রাখুন।`;
-    }
-    if (prompt.includes('দাম') || prompt.includes('মূল্য')) {
-      return `ন্যায্য মূল্য নির্ধারণের সূত্র হলো: একক মূল্য = কাঁচামাল খরচ + শ্রমের মজুরি + ওভারহেড খরচ + প্যাকেজিং + লাভ। পাইকারি অর্ডারে ২০ পিস বা ততোধিক থাকলে ইউনিট প্রতি ৫-১০% ছাড় বিবেচনা করা যায়।`;
-    }
-    return `হস্তশিল্পের মূল বিষয় হলো উপকরণ প্রস্তুতি ও ফিনিশিং। উপাদান রোদে ভালোভাবে শুকিয়ে নিন, মাপজোখ স্কেল দিয়ে ঠিক রাখুন এবং প্রান্তিক ফিনিশিংয়ে ডাবল লক স্টিচ দিন। কোনো নির্দিষ্ট সমস্যায় আমাকে জানান!`;
+): Promise<AiChatReply> {
+  const data = await postJson(
+    '/api/ai/ask-craft',
+    { prompt, craftCategory, lessonTitle, history },
+    65_000,
+    'এআই সহায়িকার সঙ্গে যোগাযোগ করা যাচ্ছে না। আবার চেষ্টা করুন।'
+  );
+  if (typeof data.reply !== 'string' || !data.reply.trim()) {
+    throw new Error('এআই থেকে কোনো লেখা উত্তর পাওয়া যায়নি। আবার চেষ্টা করুন।');
   }
+
+  if (data.source === 'gemini') {
+    return {
+      reply: data.reply,
+      source: 'gemini',
+      model: typeof data.model === 'string' ? data.model : undefined,
+    };
+  }
+  if (data.source === 'local-knowledge-base' || data.source === 'fallback-safety') {
+    return {
+      reply: data.reply,
+      source: 'fallback',
+    };
+  }
+  throw new Error('উত্তরের উৎস যাচাই করা যায়নি; উত্তরটি দেখানো হয়নি।');
 }
 
 export async function reviewProjectWithAi(
   craftCategory: string,
   lessonTitle: string,
   projectDescription: string,
-  imageBase64?: string
-) {
-  try {
-    const res = await fetch('/api/ai/review-project', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        craftCategory,
-        lessonTitle,
-        projectDescription,
-        imageBase64,
-      }),
-    });
-
-    if (!res.ok) {
-      throw new Error(`Server returned ${res.status}`);
-    }
-
-    const data = await res.json();
-    return data;
-  } catch (err: any) {
-    console.warn('AI Project review failed, using fallback rubric:', err);
-    return {
-      score: 88,
-      isApproved: true,
-      strengths: [
-        'বুননের সমতা ও ফিনিশিং সন্তোষজনক হয়েছে।',
-        'ঐতিহ্যবাহী রঙের ব্যবহার ও প্রান্তিক বাঁধন পরিচ্ছন্ন।',
-        'পাইকারি বাজারের মানদণ্ডের উপযোগী সুষম কাজ।',
-      ],
-      areasForImprovement: [
-        'কোণার প্রান্তিক ভাঁজগুলো আরও সামান্য টানটান করা যেতে পারে।',
-      ],
-      overallFeedback: `অভিনন্দন! আপনার জমা দেওয়া কাজটি প্রশংসনীয়। ধৈর্য ও সঠিক কৌশলের প্রমাণ স্পষ্ট। নিয়মিত চর্চা অব্যাহত রাখুন।`,
-      badgeEarned: 'দক্ষ শিক্ষানবিশ কারুশিল্পী',
-    };
+  imageBase64?: string,
+  assessmentCriteria?: string[]
+): Promise<AiProjectReview> {
+  const data = await postJson(
+    '/api/ai/review-project',
+    { craftCategory, lessonTitle, projectDescription, imageBase64, assessmentCriteria },
+    65_000,
+    'প্রকল্প পর্যালোচনা সেবায় যোগাযোগ করা যাচ্ছে না। আবার চেষ্টা করুন।'
+  );
+  const isStringArray = (value: unknown): value is string[] =>
+    Array.isArray(value) && value.every((item) => typeof item === 'string');
+  if (
+    data.source !== 'gemini' ||
+    typeof data.score !== 'number' ||
+    data.score < 0 ||
+    data.score > 100 ||
+    typeof data.isApproved !== 'boolean' ||
+    data.isApproved !== (data.score >= 70) ||
+    !isStringArray(data.strengths) ||
+    !isStringArray(data.areasForImprovement) ||
+    typeof data.overallFeedback !== 'string' ||
+    typeof data.badgeEarned !== 'string'
+  ) {
+    throw new Error('Gemini প্রকল্প-পর্যালোচনার উৎস বা উত্তর যাচাই করা যায়নি।');
   }
+  return {
+    score: data.score,
+    isApproved: data.isApproved,
+    strengths: data.strengths,
+    areasForImprovement: data.areasForImprovement,
+    overallFeedback: data.overallFeedback,
+    badgeEarned: data.badgeEarned,
+    source: 'gemini',
+    model: typeof data.model === 'string' ? data.model : undefined,
+  };
 }
 
-// Voice: Text-to-Speech. The server answers with Gemini audio (one clip) or the free Bangla voice
-// (several short clips, played in order); the browser's own Bangla voice is the last fallback.
+// Gemini TTS stays server-side; browser speech is an explicitly local fallback.
 export async function speakCraftText(
   text: string,
   onStart?: () => void,
   onEnd?: () => void,
-  onUnavailable?: (message: string) => void
+  onUnavailable?: (message: string) => void,
+  onFallback?: (message: string) => void
 ): Promise<() => void> {
   // Stop any currently playing audio
   stopSpeaking();
@@ -109,24 +219,38 @@ export async function speakCraftText(
     .replace(/\s+/g, ' ')
     .trim();
 
-  let clips: string[] = [];
-  try {
-    const res = await fetch('/api/ai/text-to-speech', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: cleanText }),
-    });
-    const data = await res.json();
-    clips = Array.isArray(data.audioUrls) ? data.audioUrls : data.audioDataUrl ? [data.audioDataUrl] : [];
-  } catch (err) {
-    console.warn('Server voice not reachable, falling back to browser speech:', err);
+  let audioDataUrl: string | null = generatedSpeechCache.get(cleanText) || null;
+  if (audioDataUrl) {
+    generatedSpeechCache.delete(cleanText);
+    generatedSpeechCache.set(cleanText, audioDataUrl);
+  } else {
+    try {
+      const data = await postJson(
+        '/api/ai/text-to-speech',
+        { text: cleanText },
+        65_000,
+        'Gemini কণ্ঠসেবায় যোগাযোগ করা যাচ্ছে না।'
+      );
+      if (data.source === 'gemini' && isPlayableAudioDataUrl(data.audioDataUrl)) {
+        audioDataUrl = data.audioDataUrl;
+        cacheGeneratedSpeech(cleanText, audioDataUrl);
+      } else {
+        throw new Error('Gemini-এর তৈরি চালানো যায় এমন অডিও শনাক্ত করা যায়নি।');
+      }
+    } catch {
+      if (session === speechSession) {
+        console.warn('Gemini speech unavailable; trying the installed device voice.');
+      }
+    }
   }
   if (session !== speechSession) return () => stopSpeaking(); // stopped or replaced while loading
 
-  if (clips.length) {
-    playClips(clips, session, onStart, onEnd, () => fallbackBrowserSpeak(cleanText, onStart, onEnd, onUnavailable));
+  if (audioDataUrl) {
+    playClips([audioDataUrl], session, onStart, onEnd, () =>
+      fallbackBrowserSpeak(cleanText, onStart, onEnd, onUnavailable, onFallback)
+    );
   } else {
-    fallbackBrowserSpeak(cleanText, onStart, onEnd, onUnavailable);
+    fallbackBrowserSpeak(cleanText, onStart, onEnd, onUnavailable, onFallback);
   }
   return () => {
     stopSpeaking();
@@ -146,10 +270,15 @@ function playClips(clips: string[], session: number, onStart?: () => void, onEnd
       return;
     }
     const audio = new Audio(clips[index++]);
+    audio.preload = 'auto';
     activeAudio = audio;
     audio.onplay = () => {
       if (!started) {
         started = true;
+        console.info(JSON.stringify({
+          event: 'voice.audio.playback.start',
+          mimeType: clips[index - 1].match(/^data:([^;]+)/)?.[1] || null,
+        }));
         onStart?.();
       }
     };
@@ -161,13 +290,32 @@ function playClips(clips: string[], session: number, onStart?: () => void, onEnd
       else onFail?.();
     };
     audio.onerror = failed;
-    audio.play().catch(failed);
+    if (!speechPaused) audio.play().catch(failed);
   };
   next();
 }
 
+export function pauseSpeaking() {
+  speechPaused = true;
+  activeAudio?.pause();
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    window.speechSynthesis.pause();
+  }
+}
+
+export function resumeSpeaking() {
+  speechPaused = false;
+  if (activeAudio) {
+    activeAudio.play().catch((error) => console.warn('Audio playback could not resume:', error));
+  }
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    window.speechSynthesis.resume();
+  }
+}
+
 export function stopSpeaking() {
   speechSession++;
+  speechPaused = false;
   if (activeAudio) {
     activeAudio.pause();
     activeAudio.currentTime = 0;
@@ -183,20 +331,25 @@ function loadVoices(): Promise<SpeechSynthesisVoice[]> {
   const voices = window.speechSynthesis.getVoices();
   if (voices.length) return Promise.resolve(voices);
   return new Promise((resolve) => {
-    const done = () => resolve(window.speechSynthesis.getVoices());
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const done = () => {
+      if (timeout) clearTimeout(timeout);
+      resolve(window.speechSynthesis.getVoices());
+    };
     window.speechSynthesis.addEventListener('voiceschanged', done, { once: true });
-    setTimeout(done, 3000); // Edge's online Bangla voices can take a moment to appear
+    timeout = setTimeout(done, 3000);
   });
 }
 
 const NO_BANGLA_VOICE =
-  'উত্তর পড়ে শোনানো যাচ্ছে না: সার্ভার বাংলা ভয়েস আনতে পারেনি (ইন্টারনেট সংযোগ দেখুন) এবং এই ব্রাউজারেও বাংলা ভয়েস নেই। ইন্টারনেট চালু করে আবার চেষ্টা করুন, অথবা Microsoft Edge ব্যবহার করুন।';
+  'এই ডিভাইসে উপযুক্ত বাংলা/ইংরেজি কণ্ঠ নেই এবং Gemini অডিওও পাওয়া যায়নি।';
 
 async function fallbackBrowserSpeak(
   text: string,
   onStart?: () => void,
   onEnd?: () => void,
-  onUnavailable?: (message: string) => void
+  onUnavailable?: (message: string) => void,
+  onFallback?: (message: string) => void
 ) {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
     onUnavailable?.(NO_BANGLA_VOICE);
@@ -211,17 +364,21 @@ async function fallbackBrowserSpeak(
   utterance.rate = 0.95; // gentle, steady pace suitable for learning
   utterance.pitch = 1.05; // warm feminine tone
 
-  // Only a Bangla voice (bn-BD / bn-IN) can read Bangla script. English (India) or Hindi voices
-  // read it as silence or gibberish, so they are never used.
+  // Never substitute an English or Bengali (India) voice for the requested Bangladesh voice.
   const voices = await loadVoices();
-  const banglaVoice = voices.find((v) => v.lang.toLowerCase().startsWith('bn'));
+  const containsBangla = /[\u0980-\u09ff]/.test(text);
+  const voice = containsBangla
+    ? voices.find((v) => v.lang.toLowerCase() === 'bn-bd')
+    : voices.find((v) => v.lang.toLowerCase().startsWith('en-'));
   if (session !== speechSession) return;
-  if (!banglaVoice) {
+  if (!voice) {
     onUnavailable?.(NO_BANGLA_VOICE);
     onEnd?.();
     return;
   }
-  utterance.voice = banglaVoice;
+  utterance.voice = voice;
+  utterance.lang = voice.lang;
+  onFallback?.('এটি ডিভাইসের স্থানীয় কণ্ঠ—Gemini তৈরি করা অডিও নয়।');
 
   utterance.onstart = () => onStart?.();
   // A cancelled utterance (the user started another message) must not reset the new one's state.
@@ -229,36 +386,42 @@ async function fallbackBrowserSpeak(
   utterance.onerror = () => session === speechSession && onEnd?.();
 
   window.speechSynthesis.speak(utterance);
+  if (speechPaused) window.speechSynthesis.pause();
 }
 
-// Voice: Transcribe Audio using Gemini 3.5 Transcribe
+// Audio is held in memory and sent only for transcription; it is not persisted by the app.
 export async function transcribeCraftAudio(audioBlob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
+  if (!audioBlob.size) {
+    throw new Error('কোনো অডিও রেকর্ড হয়নি। মাইক্রোফোন চেপে আবার বলুন।');
+  }
+  if (audioBlob.size > 6_000_000) {
+    throw new Error('রেকর্ডিংটি বেশি বড় হয়েছে। ৩০ সেকেন্ডের মধ্যে আবার বলুন।');
+  }
+
+  const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
-    reader.onloadend = async () => {
-      try {
-        const base64Data = reader.result as string;
-        const res = await fetch('/api/ai/transcribe', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            audioBase64: base64Data,
-            mimeType: audioBlob.type || 'audio/webm',
-          }),
-        });
-
-        if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          throw new Error(body.error || 'ভয়েস থেকে লেখা তৈরি করা যায়নি। আবার চেষ্টা করুন বা লিখে প্রশ্ন করুন।');
-        }
-
-        const data = await res.json();
-        resolve(data.transcription || '');
-      } catch (err) {
-        reject(err);
-      }
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('রেকর্ড করা অডিও পড়া যায়নি।'));
     };
-    reader.onerror = reject;
+    reader.onerror = () => reject(new Error('রেকর্ড করা অডিও পড়া যায়নি।'));
     reader.readAsDataURL(audioBlob);
   });
+  const data = await postJson(
+    '/api/ai/transcribe',
+    {
+      audioBase64: dataUrl,
+      mimeType: audioBlob.type.split(';')[0] || 'audio/webm',
+    },
+    65_000,
+    'কথা থেকে লেখা তৈরি করা যায়নি। আবার বলুন বা লিখে প্রশ্ন করুন।'
+  );
+  if (
+    data.source !== 'gemini' ||
+    typeof data.transcription !== 'string' ||
+    !data.transcription.trim()
+  ) {
+    throw new Error('কথাটি স্পষ্টভাবে লেখা যায়নি। আবার বলুন বা লিখে প্রশ্ন করুন।');
+  }
+  return data.transcription.trim();
 }

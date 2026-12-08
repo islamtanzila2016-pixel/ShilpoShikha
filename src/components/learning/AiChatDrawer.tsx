@@ -4,10 +4,13 @@ import {
   askCraftAi,
   AiChatMessage,
   speakCraftText,
+  pauseSpeaking,
+  resumeSpeaking,
   stopSpeaking,
   transcribeCraftAudio,
 } from '../../services/aiService';
 import {
+  AudioLines,
   X,
   Send,
   Sparkles,
@@ -17,11 +20,13 @@ import {
   HelpCircle,
   Lightbulb,
   Mic,
-  MicOff,
   Volume2,
   VolumeX,
   Radio,
   Square,
+  Pause,
+  Play,
+  MessageSquareText,
 } from 'lucide-react';
 
 export const AiChatDrawer: React.FC = () => {
@@ -43,19 +48,30 @@ export const AiChatDrawer: React.FC = () => {
     },
   ]);
   const [isLoading, setIsLoading] = useState(false);
+  const [loadingLabel, setLoadingLabel] = useState('সহায়িকা পরামর্শ প্রস্তুত করছে...');
+  const [chatError, setChatError] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [playingMessageId, setPlayingMessageId] = useState<string | null>(null);
-  const [autoVoiceEnabled, setAutoVoiceEnabled] = useState(true); // default true for accessibility
+  const [isSpeechLoading, setIsSpeechLoading] = useState(false);
+  const [isSpeechPaused, setIsSpeechPaused] = useState(false);
+  const [autoVoiceEnabled, setAutoVoiceEnabled] = useState(true);
+  const pendingRequestRef = useRef(false);
   const [speechRecognitionSupported, setSpeechRecognitionSupported] = useState(true);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
+  const [inputMode, setInputMode] = useState<'text' | 'voice'>('text');
+  const [transcriptReady, setTranscriptReady] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const recognitionRef = useRef<any>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordingTimerRef = useRef<number | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const voiceSessionRef = useRef<string | null>(null);
+  const recordingStartedAtRef = useRef<number | null>(null);
   // Set when the browser's speech service is unusable (e.g. "network" in Edge / VS Code's browser),
   // so the mic goes straight to recording + server transcription next time.
   const recognitionBrokenRef = useRef(false);
+  const discardRecordingRef = useRef(false);
   // Latest recorder starter for the recognition callbacks, which are created only once.
   const startRecorderRef = useRef<() => void>(() => {});
   // Per listening session: did we hear anything, or report an error already?
@@ -72,11 +88,18 @@ export const AiChatDrawer: React.FC = () => {
     if (!isAiDrawerOpen) {
       stopSpeaking();
       setPlayingMessageId(null);
+      setIsSpeechLoading(false);
+      setIsSpeechPaused(false);
       setIsRecording(false);
+      if (recordingTimerRef.current !== null) {
+        window.clearTimeout(recordingTimerRef.current);
+        recordingTimerRef.current = null;
+      }
       try {
         recognitionRef.current?.stop();
       } catch (e) {}
       if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+        discardRecordingRef.current = true;
         mediaRecorderRef.current.stop();
       }
     }
@@ -101,10 +124,22 @@ export const AiChatDrawer: React.FC = () => {
           if (transcript) {
             heardRef.current = true;
             setInputPrompt(transcript);
+            setTranscriptReady(true);
           }
         };
 
+        recognition.onstart = () => {
+          console.info(JSON.stringify({
+            event: 'voice.recognition.start',
+            voiceSessionId: voiceSessionRef.current,
+          }));
+        };
         recognition.onend = () => {
+          console.info(JSON.stringify({
+            event: 'voice.recognition.complete',
+            voiceSessionId: voiceSessionRef.current,
+            heardSpeech: heardRef.current,
+          }));
           // After a "network" error the recorder has taken over this session; leave it running.
           if (recognitionBrokenRef.current) return;
           setIsRecording(false);
@@ -127,6 +162,8 @@ export const AiChatDrawer: React.FC = () => {
           } else if (['network', 'service-not-allowed', 'language-not-supported'].includes(event.error)) {
             // The browser's speech service is not available here: record and transcribe on the server.
             recognitionBrokenRef.current = true;
+            setSpeechRecognitionSupported(false);
+            setVoiceNotice('ব্রাউজারের কথার সেবা পাওয়া যায়নি। রেকর্ড করে সার্ভারে লেখা তৈরি করা হবে।');
             startRecorderRef.current();
           }
         };
@@ -151,8 +188,16 @@ export const AiChatDrawer: React.FC = () => {
 
   // Start Voice Recording
   const startRecording = async () => {
+    voiceSessionRef.current = crypto.randomUUID();
+    recordingStartedAtRef.current = performance.now();
+    console.info(JSON.stringify({
+      event: 'voice.capture.start',
+      voiceSessionId: voiceSessionRef.current,
+    }));
     setInputPrompt('');
+    setTranscriptReady(false);
     setVoiceNotice(null);
+    discardRecordingRef.current = false;
     setIsRecording(true);
 
     // If Web Speech Recognition is available, start it
@@ -164,6 +209,8 @@ export const AiChatDrawer: React.FC = () => {
         return;
       } catch (err) {
         console.warn('Recognition start failed, falling back to MediaRecorder', err);
+        recognitionBrokenRef.current = true;
+        setSpeechRecognitionSupported(false);
       }
     }
     await startMediaRecorder();
@@ -172,10 +219,18 @@ export const AiChatDrawer: React.FC = () => {
   // Fallback: MediaRecorder with Gemini Transcribe (server)
   const startMediaRecorder = async () => {
     setIsRecording(true);
+    let stream: MediaStream | undefined;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const activeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = activeStream;
       audioChunksRef.current = [];
-      const mediaRecorder = new MediaRecorder(stream);
+      const supportedMimeType = typeof MediaRecorder.isTypeSupported === 'function'
+        ? ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
+          .find((mimeType) => MediaRecorder.isTypeSupported(mimeType))
+        : undefined;
+      const mediaRecorder = supportedMimeType
+        ? new MediaRecorder(stream, { mimeType: supportedMimeType })
+        : new MediaRecorder(stream);
       mediaRecorderRef.current = mediaRecorder;
 
       mediaRecorder.ondataavailable = (event) => {
@@ -185,28 +240,84 @@ export const AiChatDrawer: React.FC = () => {
       };
 
       mediaRecorder.onstop = async () => {
-        stream.getTracks().forEach((track) => track.stop());
-        const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+        console.info(JSON.stringify({
+          event: 'voice.capture.complete',
+          voiceSessionId: voiceSessionRef.current,
+          durationMs: recordingStartedAtRef.current === null
+            ? null
+            : Math.round(performance.now() - recordingStartedAtRef.current),
+        }));
+        if (recordingTimerRef.current !== null) {
+          window.clearTimeout(recordingTimerRef.current);
+          recordingTimerRef.current = null;
+        }
+        activeStream.getTracks().forEach((track) => track.stop());
+        const chunks = audioChunksRef.current;
+        audioChunksRef.current = [];
+        if (discardRecordingRef.current) return;
+        const audioBlob = new Blob(chunks, { type: mediaRecorder.mimeType || 'audio/webm' });
+        if (!audioBlob.size) {
+          setVoiceNotice('কোনো অডিও রেকর্ড হয়নি। আবার বলুন, অথবা প্রশ্নটি লিখুন।');
+          return;
+        }
         try {
           setIsLoading(true);
+          setLoadingLabel('আপনার কথাকে লেখায় রূপান্তর করছে...');
           const transcription = await transcribeCraftAudio(audioBlob);
           if (transcription) {
+            console.info(JSON.stringify({
+              event: 'voice.transcript.ready',
+              voiceSessionId: voiceSessionRef.current,
+              characterCount: transcription.length,
+            }));
             setInputPrompt(transcription);
-            handleSend(transcription);
+            setTranscriptReady(true);
+            setVoiceNotice('শোনা কথাটি যাচাই বা সংশোধন করে পাঠান। রেকর্ডিং সংরক্ষণ করা হয় না।');
+          } else {
+            setVoiceNotice('কথাটি স্পষ্টভাবে ধরা যায়নি। আবার বলুন, অথবা প্রশ্নটি লিখুন।');
           }
         } catch (e) {
           console.error('Transcription error:', e);
           setVoiceNotice(e instanceof Error ? e.message : 'ভয়েস থেকে লেখা তৈরি করা যায়নি। লিখে প্রশ্ন করুন।');
         } finally {
+          chunks.length = 0;
           setIsLoading(false);
+          setLoadingLabel('সহায়িকা পরামর্শ প্রস্তুত করছে...');
         }
+      };
+      mediaRecorder.onerror = () => {
+        discardRecordingRef.current = true;
+        if (recordingTimerRef.current !== null) {
+          window.clearTimeout(recordingTimerRef.current);
+          recordingTimerRef.current = null;
+        }
+        activeStream.getTracks().forEach((track) => track.stop());
+        audioChunksRef.current = [];
+        setIsRecording(false);
+        setVoiceNotice('রেকর্ডিংয়ে সমস্যা হয়েছে। আবার চেষ্টা করুন, অথবা প্রশ্নটি লিখুন।');
       };
 
       mediaRecorder.start();
+      recordingTimerRef.current = window.setTimeout(() => {
+        recordingTimerRef.current = null;
+        if (mediaRecorder.state === 'recording') {
+          setVoiceNotice('৩০ সেকেন্ড রেকর্ডিং হয়েছে। শোনা কথাটি যাচাই করে পাঠান।');
+          mediaRecorder.stop();
+          setIsRecording(false);
+        }
+      }, 30_000);
     } catch (err) {
+      stream?.getTracks().forEach((track) => track.stop());
       console.error('Microphone permission denied or unsupported:', err);
       setIsRecording(false);
-      setVoiceNotice('মাইক্রোফোন ব্যবহারের অনুমতি দিন (ব্রাউজারের ঠিকানা বারের লক আইকন থেকে), অথবা প্রশ্নটি লিখে পাঠান।');
+      const errorName = err instanceof Error ? err.name : '';
+      setVoiceNotice(
+        errorName === 'NotAllowedError' || errorName === 'SecurityError'
+          ? 'মাইক্রোফোন ব্যবহারের অনুমতি দিন (ব্রাউজারের ঠিকানা বারের লক আইকন থেকে), অথবা প্রশ্নটি লিখুন।'
+          : errorName === 'NotFoundError'
+            ? 'কোনো মাইক্রোফোন পাওয়া যায়নি। মাইক্রোফোন সংযুক্ত আছে কিনা দেখুন।'
+            : 'মাইক্রোফোন চালু করা যায়নি। অনুমতি ও সংযোগ পরীক্ষা করুন, অথবা প্রশ্নটি লিখুন।'
+      );
     }
   };
   startRecorderRef.current = () => {
@@ -215,6 +326,10 @@ export const AiChatDrawer: React.FC = () => {
 
   const stopRecording = () => {
     setIsRecording(false);
+    if (recordingTimerRef.current !== null) {
+      window.clearTimeout(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
     if (recognitionRef.current) {
       try {
         recognitionRef.current.stop();
@@ -227,27 +342,40 @@ export const AiChatDrawer: React.FC = () => {
 
   // Play Speech Output
   const handlePlayVoice = (msgId: string, text: string) => {
-    if (playingMessageId === msgId) {
-      stopSpeaking();
-      setPlayingMessageId(null);
-      return;
-    }
-
+    stopSpeaking();
     setPlayingMessageId(msgId);
+    setIsSpeechLoading(true);
+    setIsSpeechPaused(false);
     speakCraftText(
       text,
-      () => setPlayingMessageId(msgId),
-      () => setPlayingMessageId(null),
+      () => {
+        setPlayingMessageId(msgId);
+        setIsSpeechLoading(false);
+        setIsSpeechPaused(false);
+      },
+      () => {
+        setPlayingMessageId(null);
+        setIsSpeechLoading(false);
+        setIsSpeechPaused(false);
+      },
+      (message) => {
+        setIsSpeechLoading(false);
+        setVoiceNotice(message);
+      },
       (message) => setVoiceNotice(message)
     );
   };
 
   const handleSend = async (textToSend?: string) => {
     const query = (textToSend || inputPrompt).trim();
-    if (!query || isLoading) return;
-
-    if (isRecording) {
-      stopRecording();
+    if (!query || pendingRequestRef.current || isRecording) return;
+    pendingRequestRef.current = true;
+    if (transcriptReady) {
+      console.info(JSON.stringify({
+        event: 'voice.transcript.submitted',
+        voiceSessionId: voiceSessionRef.current,
+        characterCount: query.length,
+      }));
     }
 
     const userMsg: AiChatMessage = {
@@ -259,15 +387,18 @@ export const AiChatDrawer: React.FC = () => {
 
     setMessages((prev) => [...prev, userMsg]);
     setInputPrompt('');
+    setTranscriptReady(false);
+    setChatError(null);
+    setLoadingLabel('সহায়িকা পরামর্শ প্রস্তুত করছে...');
     setIsLoading(true);
 
     try {
-      const history = messages.slice(-4).map((m) => ({
+      const history = messages.slice(-12).map((m) => ({
         sender: m.sender,
         text: m.text,
       }));
 
-      const reply = await askCraftAi(
+      const result = await askCraftAi(
         query,
         selectedCategory?.nameBn || 'হস্তশিল্প',
         selectedLesson?.titleBn || 'সাধারণ প্রশিক্ষণ',
@@ -278,20 +409,30 @@ export const AiChatDrawer: React.FC = () => {
       const aiMsg: AiChatMessage = {
         id: aiMsgId,
         sender: 'ai',
-        text: reply,
+        text: result.reply,
         timestamp: new Date().toLocaleTimeString('bn-BD', { hour: '2-digit', minute: '2-digit' }),
+        source: result.source,
+        model: result.model,
       };
 
       setMessages((prev) => [...prev, aiMsg]);
 
       // If autoplay voice is enabled, speak out loud automatically!
-      if (autoVoiceEnabled) {
-        handlePlayVoice(aiMsgId, reply);
+      if (autoVoiceEnabled && inputMode === 'voice') {
+        handlePlayVoice(aiMsgId, result.reply);
       }
     } catch (err) {
-      console.error(err);
+      setMessages((prev) => prev.filter((message) => message.id !== userMsg.id));
+      setInputPrompt(query);
+      setChatError(
+        err instanceof Error
+          ? err.message
+          : 'এআই সহায়িকার সঙ্গে যোগাযোগ করা যায়নি। আবার চেষ্টা করুন।'
+      );
     } finally {
+      pendingRequestRef.current = false;
       setIsLoading(false);
+      setLoadingLabel('সহায়িকা পরামর্শ প্রস্তুত করছে...');
     }
   };
 
@@ -325,24 +466,28 @@ export const AiChatDrawer: React.FC = () => {
             <button
               onClick={() => {
                 setAutoVoiceEnabled(!autoVoiceEnabled);
-                if (autoVoiceEnabled) stopSpeaking();
+                if (autoVoiceEnabled) {
+                  stopSpeaking();
+                  setPlayingMessageId(null);
+                  setIsSpeechPaused(false);
+                }
               }}
               className={`p-1.5 rounded-lg text-xs flex items-center gap-1 transition-colors ${
                 autoVoiceEnabled
                   ? 'bg-amber-700 text-amber-100 hover:bg-amber-600'
                   : 'bg-amber-950/60 text-amber-400 hover:bg-amber-950'
               }`}
-              title={autoVoiceEnabled ? 'স্বয়ংক্রিয় ভয়েস চালু আছে' : 'স্বয়ংক্রিয় ভয়েস বন্ধ'}
+              title={autoVoiceEnabled ? 'স্বয়ংক্রিয় উত্তর মিউট করুন' : 'স্বয়ংক্রিয় উত্তর শোনান'}
             >
               {autoVoiceEnabled ? (
                 <>
                   <Volume2 className="w-4 h-4 text-amber-300" />
-                  <span className="text-[10px] font-medium hidden sm:inline">ভয়েস চালু</span>
+                  <span className="text-[10px] font-medium hidden sm:inline">মিউট</span>
                 </>
               ) : (
                 <>
                   <VolumeX className="w-4 h-4 text-stone-400" />
-                  <span className="text-[10px] font-medium hidden sm:inline">ভয়েস বন্ধ</span>
+                  <span className="text-[10px] font-medium hidden sm:inline">শব্দ চালু</span>
                 </>
               )}
             </button>
@@ -410,31 +555,65 @@ export const AiChatDrawer: React.FC = () => {
                       : 'bg-white text-stone-800 border border-stone-200 rounded-tl-none'
                   }`}
                 >
+                  {m.sender === 'ai' && m.source && (
+                    <div className="text-[9px] font-semibold text-stone-500">
+                      {m.source === 'gemini'
+                        ? `Gemini${m.model ? ` · ${m.model}` : ''}`
+                        : 'স্থানীয় fallback · Gemini উত্তর নয়'}
+                    </div>
+                  )}
                   <div className="whitespace-pre-wrap">{m.text}</div>
 
                   {/* Audio Speaker Button for AI Message */}
                   {m.sender === 'ai' && (
                     <div className="flex items-center justify-between pt-1 border-t border-stone-100 text-[10px]">
-                      <button
-                        onClick={() => handlePlayVoice(m.id, m.text)}
-                        className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-bold transition-all ${
-                          isPlayingThis
-                            ? 'bg-amber-800 text-white animate-pulse'
-                            : 'bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200'
-                        }`}
-                      >
-                        {isPlayingThis ? (
-                          <>
-                            <Square className="w-3 h-3 fill-current text-white" />
-                            <span>কথা থামান</span>
-                          </>
+                      <div className="flex items-center gap-1">
+                        {isPlayingThis && (
+                          <span role="status" className="mr-1 text-[9px] text-amber-800">
+                            {isSpeechLoading ? 'কণ্ঠ তৈরি হচ্ছে' : isSpeechPaused ? 'থামানো আছে' : 'শোনানো হচ্ছে'}
+                          </span>
+                        )}
+                        {!isPlayingThis ? (
+                          <button
+                            onClick={() => handlePlayVoice(m.id, m.text)}
+                            aria-label="উত্তরটি আবার শুনুন"
+                            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-bold bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200"
+                          >
+                            <Volume2 className="w-3.5 h-3.5 text-amber-700" />
+                            <span>শুনুন / আবার শুনুন</span>
+                          </button>
                         ) : (
                           <>
-                            <Volume2 className="w-3.5 h-3.5 text-amber-700" />
-                            <span>ভয়েসে শুনুন 🔊</span>
+                            <button
+                              onClick={() => {
+                                if (isSpeechPaused) {
+                                  resumeSpeaking();
+                                  setIsSpeechPaused(false);
+                                } else {
+                                  pauseSpeaking();
+                                  setIsSpeechPaused(true);
+                                }
+                              }}
+                              aria-label={isSpeechPaused ? 'কথা চালিয়ে যান' : 'কথা থামিয়ে রাখুন'}
+                              className="rounded-lg p-1.5 text-amber-900 hover:bg-amber-100"
+                            >
+                              {isSpeechPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+                            </button>
+                            <button
+                              onClick={() => {
+                                stopSpeaking();
+                                setPlayingMessageId(null);
+                                setIsSpeechLoading(false);
+                                setIsSpeechPaused(false);
+                              }}
+                              aria-label="কথা বন্ধ করুন"
+                              className="rounded-lg p-1.5 text-amber-900 hover:bg-amber-100"
+                            >
+                              <Square className="w-3.5 h-3.5 fill-current" />
+                            </button>
                           </>
                         )}
-                      </button>
+                      </div>
 
                       <span className="text-[9px] text-stone-400 font-sans">{m.timestamp}</span>
                     </div>
@@ -453,7 +632,7 @@ export const AiChatDrawer: React.FC = () => {
           {isLoading && (
             <div className="flex items-center gap-2 text-stone-500 text-xs bg-white p-3 rounded-2xl border border-stone-200 w-fit">
               <Loader2 className="w-4 h-4 animate-spin text-amber-700" />
-              <span>সহায়িকা পরামর্শ প্রস্তুত করছে...</span>
+              <span>{loadingLabel}</span>
             </div>
           )}
 
@@ -479,6 +658,15 @@ export const AiChatDrawer: React.FC = () => {
           </div>
         </div>
 
+        {chatError && (
+          <div role="alert" className="mx-3 mb-2 flex items-start justify-between gap-2 bg-red-50 border border-red-200 text-red-900 text-[11px] leading-relaxed rounded-xl p-2.5">
+            <span>{chatError}</span>
+            <button type="button" aria-label="বার্তা বন্ধ করুন" onClick={() => setChatError(null)} className="font-bold shrink-0">
+              ✕
+            </button>
+          </div>
+        )}
+
         {/* Voice problems (no Bangla voice, mic blocked, transcription unavailable) */}
         {voiceNotice && (
           <div role="alert" className="mx-3 mb-2 flex items-start justify-between gap-2 bg-amber-50 border border-amber-300 text-amber-950 text-[11px] leading-relaxed rounded-xl p-2.5">
@@ -489,39 +677,79 @@ export const AiChatDrawer: React.FC = () => {
           </div>
         )}
 
-        {/* Input Bar with Voice Microphone and Send */}
-        <div className="p-3 bg-white border-t border-stone-200 flex items-center gap-2">
-          {/* Voice Microphone Input Button */}
-          <button
-            type="button"
-            onClick={isRecording ? stopRecording : startRecording}
-            className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 transition-all shadow-sm ${
-              isRecording
-                ? 'bg-red-600 text-white animate-pulse ring-4 ring-red-200'
-                : 'bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300'
-            }`}
-            title={isRecording ? 'রেকর্ডিং বন্ধ করুন' : 'মুখে বাংলায় বলুন (ভয়েস ইনপুট)'}
-          >
-            {isRecording ? <Square className="w-5 h-5 fill-current" /> : <Mic className="w-5 h-5" />}
-          </button>
-
-          <input
-            type="text"
-            placeholder={isRecording ? 'শুনছি, বলুন...' : 'মুখে বলুন বা বাংলায় লিখুন...'}
-            value={inputPrompt}
-            onChange={(e) => setInputPrompt(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && handleSend()}
-            className="flex-1 px-3.5 py-2.5 bg-stone-50 border border-stone-200 rounded-xl text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-amber-700 focus:border-transparent"
-          />
-
-          <button
-            disabled={!inputPrompt.trim() || isLoading}
-            onClick={() => handleSend()}
-            className="w-11 h-11 rounded-2xl bg-amber-800 hover:bg-amber-900 text-white flex items-center justify-center shrink-0 disabled:opacity-40 transition-all shadow-sm active:scale-95"
-            title="বার্তা পাঠান"
-          >
-            <Send className="w-4 h-4" />
-          </button>
+        {/* Switch modes without preventing transcription review before sending. */}
+        <div className="border-t border-stone-200 bg-white p-3">
+          <div className="mb-2 flex w-fit rounded-xl bg-stone-100 p-1" role="group" aria-label="কথোপকথনের ধরন">
+            <button
+              type="button"
+              onClick={() => {
+                if (isRecording) stopRecording();
+                setInputMode('text');
+              }}
+              aria-pressed={inputMode === 'text'}
+              className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${inputMode === 'text' ? 'bg-white text-amber-900 shadow-sm' : 'text-stone-600'}`}
+            >
+              <MessageSquareText className="h-3.5 w-3.5" /> লিখে বলুন
+            </button>
+            <button
+              type="button"
+              onClick={() => setInputMode('voice')}
+              aria-pressed={inputMode === 'voice'}
+              className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${inputMode === 'voice' ? 'bg-white text-amber-900 shadow-sm' : 'text-stone-600'}`}
+            >
+              <AudioLines className="h-3.5 w-3.5" /> মুখে বলুন
+            </button>
+          </div>
+          {inputMode === 'voice' && (
+            <p className="mb-2 text-[10px] leading-relaxed text-stone-500">
+              {transcriptReady
+                ? 'শোনা কথাটি নিচে দেখুন, প্রয়োজনে ঠিক করে তারপর পাঠান।'
+                : speechRecognitionSupported
+                  ? 'বাংলায় বলুন; লেখা তৈরি হলে যাচাই করে পাঠাতে পারবেন।'
+                  : 'রেকর্ড করা কথা লেখা হবে; পাঠানোর আগে আপনি তা সংশোধন করতে পারবেন।'}
+              {' '}অ্যাপ রেকর্ডিং সংরক্ষণ করে না।
+            </p>
+          )}
+          <div className="flex items-center gap-2">
+            {inputMode === 'voice' && (
+              <button
+                type="button"
+                onClick={isRecording ? stopRecording : startRecording}
+                disabled={isLoading}
+                className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 transition-all shadow-sm ${
+                  isRecording
+                    ? 'bg-red-600 text-white animate-pulse ring-4 ring-red-200'
+                    : 'bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300'
+                }`}
+                title={isRecording ? 'রেকর্ডিং বন্ধ করুন' : 'মুখে বাংলায় বলুন'}
+                aria-label={isRecording ? 'রেকর্ডিং বন্ধ করুন' : 'মুখে বাংলায় বলুন'}
+              >
+                {isRecording ? <Square className="w-5 h-5 fill-current" /> : <Mic className="w-5 h-5" />}
+              </button>
+            )}
+            <input
+              type="text"
+              aria-label={inputMode === 'voice' ? 'শোনা বাংলা কথা, সম্পাদনা করা যাবে' : 'বাংলায় প্রশ্ন লিখুন'}
+              lang="bn"
+              placeholder={isRecording ? 'শুনছি, বলুন...' : inputMode === 'voice' ? 'শোনা কথাটি এখানে দেখা যাবে...' : 'বাংলায় প্রশ্ন লিখুন...'}
+              value={inputPrompt}
+              onChange={(e) => {
+                setInputPrompt(e.target.value);
+                setTranscriptReady(false);
+              }}
+              onKeyDown={(e) => e.key === 'Enter' && handleSend()}
+              className="min-w-0 flex-1 rounded-xl border border-stone-200 bg-stone-50 px-3.5 py-2.5 text-xs focus:border-transparent focus:outline-none focus:ring-2 focus:ring-amber-700 sm:text-sm"
+            />
+            <button
+              disabled={!inputPrompt.trim() || isLoading || isRecording}
+              onClick={() => handleSend()}
+              className="w-11 h-11 rounded-2xl bg-amber-800 hover:bg-amber-900 text-white flex items-center justify-center shrink-0 disabled:opacity-40 transition-all shadow-sm active:scale-95"
+              title="বার্তা পাঠান"
+              aria-label="বার্তা পাঠান"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       </div>
     </div>

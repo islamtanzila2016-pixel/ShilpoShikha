@@ -285,6 +285,7 @@ export const INITIAL_SUBMISSIONS: ProjectSubmission[] = [
     photoUrl: '/images/craft_nakshi_kantha_1793820074267.jpg',
     submittedAt: '২৬ জানুয়ারি, ২০২৬',
     status: 'approved',
+    assessmentSource: 'demo-seed',
     score: 94,
     aiFeedback: {
       score: 94,
@@ -316,8 +317,8 @@ export const INITIAL_NOTIFICATIONS: NotificationItem[] = [
   },
   {
     id: 'notif-2',
-    titleBn: 'প্রকল্প মূল্যায়ন সম্পন্ন ✅',
-    messageBn: 'আপনার জমা দেওয়া ব্যবহারিক প্রকল্প ১ এআই ও ট্রেইনার কর্তৃক ৯৪% স্কোরে অনুমোদিত হয়েছে।',
+    titleBn: 'ডেমো প্রকল্প অনুমোদন ✅',
+    messageBn: 'ডেমো নমুনা প্রকল্পে ৯৪% স্কোর দেখানো হয়েছে; এটি বাস্তব Gemini মূল্যায়ন নয়।',
     type: 'project',
     read: false,
     timestamp: '২৮ জানু, ২০২৬ · সকাল ০৯:১৫',

@@ -145,6 +145,7 @@ export interface ProjectSubmission {
   photoUrl: string;
   submittedAt: string;
   status: 'pending' | 'approved' | 'rejected';
+  assessmentSource?: 'gemini' | 'not_run' | 'demo-seed';
   score?: number;
   aiFeedback?: AiProjectFeedback;
   trainerFeedback?: string;

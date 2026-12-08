@@ -281,6 +281,14 @@ export const AdminDashboard: React.FC = () => {
           <div className="space-y-3">
             {submissions.map((sub) => {
               const isSelected = selectedSubForReview === sub.id;
+              const assessmentLabel =
+                sub.assessmentSource === 'gemini'
+                  ? 'Gemini প্রাথমিক পর্যালোচনা:'
+                  : sub.assessmentSource === 'demo-seed'
+                    ? 'ডেমো নমুনা মূল্যায়ন (বাস্তব Gemini নয়):'
+                    : sub.assessmentSource === 'not_run'
+                      ? 'AI মূল্যায়ন চালানো হয়নি:'
+                      : 'মূল্যায়নের উৎস যাচাই করা যায়নি:';
               return (
                 <div
                   key={sub.id}
@@ -328,10 +336,14 @@ export const AdminDashboard: React.FC = () => {
                         "{sub.description}"
                       </p>
 
-                      {sub.aiFeedback && (
+                      {(sub.aiFeedback || sub.assessmentSource === 'not_run') && (
                         <div className="bg-amber-50/60 p-3 rounded-xl border border-amber-200/80 space-y-1">
-                          <span className="font-bold text-amber-900">এআই প্রাথমিক পর্যালোচনা:</span>
-                          <p>{sub.aiFeedback.overallFeedback}</p>
+                          <span className="font-bold text-amber-900">{assessmentLabel}</span>
+                          {sub.aiFeedback ? (
+                            <p>{sub.aiFeedback.overallFeedback}</p>
+                          ) : (
+                            <p>ছবি ও বিবরণ প্রশিক্ষকের হাতে পর্যালোচনার জন্য অপেক্ষমাণ; কোনো AI স্কোর নেই।</p>
+                          )}
                         </div>
                       )}
 
