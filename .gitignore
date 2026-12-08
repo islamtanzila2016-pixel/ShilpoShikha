@@ -15,3 +15,6 @@ __pycache__/
 backend/uploads/
 
 .venv/
+
+# Vercel local build output
+.vercel/

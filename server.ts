@@ -434,4 +434,9 @@ async function startServer() {
   });
 }
 
-startServer();
+// On Vercel, api/index.ts imports `app` and serves it as a serverless function. Nothing listens
+// or serves dist/ there (Vercel hosts the static files itself), so only start the server elsewhere.
+export { app };
+if (!process.env.VERCEL) {
+  startServer();
+}
