@@ -1,0 +1,6 @@
+# Railway hosts only the FastAPI backend. Without this, the presence of package.json
+# makes Railway build the repo as a Node app instead.
+providers = ["python"]
+
+[start]
+cmd = "python -m uvicorn backend.main:app --host 0.0.0.0 --port $PORT"
